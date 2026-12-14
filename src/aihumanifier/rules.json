@@ -1,0 +1,102 @@
+{
+  "catalog_version": "1.0.0",
+  "language": "JavaScript",
+  "rules": [
+    {
+      "id": "JS-COMPLEXITY-001",
+      "version": "1.0.0",
+      "category": "unnecessary_complexity",
+      "severity": "info",
+      "status": "active",
+      "explanation": "A conditional expression contains another conditional expression. Nested choices can be harder to scan, but this is a review signal rather than proof of poor design.",
+      "applicability": "AST-confirmed JavaScript conditional expressions only.",
+      "exceptions": "Compact expressions may match the surrounding project style or make a simple mapping clearer.",
+      "safety_risks": "Splitting or reordering branches can change evaluation order, side effects, or null handling.",
+      "remediation": "Review readability and branch evaluation in context; no automatic fix is proposed."
+    },
+    {
+      "id": "JS-REDUNDANCY-001",
+      "version": "1.0.0",
+      "category": "redundancy",
+      "severity": "info",
+      "status": "active",
+      "explanation": "Two identical expression statements occur in the same statement block.",
+      "applicability": "AST-confirmed exact statement text after whitespace normalization; string and comment content remain significant.",
+      "exceptions": "Repeated logging, assertions, security checks, cleanup, or deliberately repeated calls may be intentional.",
+      "safety_risks": "Removing a repeated statement can remove a side effect, audit record, validation, or required ordering.",
+      "remediation": "Check whether the repeated effects are intentional; no automatic fix is proposed."
+    },
+    {
+      "id": "JS-NESTING-001",
+      "version": "1.0.0",
+      "category": "unnecessary_complexity",
+      "severity": "info",
+      "status": "active",
+      "explanation": "A brace-delimited block reaches a nesting depth of 6 or more levels, which can make control flow harder to follow.",
+      "applicability": "Deterministic lexical-structural brace scan outside string literals, template text, and comments.",
+      "exceptions": "Deeply nested object configurations, switch/callback structures, or state machines may be idiomatic in local modules.",
+      "safety_risks": "Extracting helper functions or inverting conditions can alter closure bindings, evaluation order, or exception flow.",
+      "remediation": "Review whether early returns or extracting cohesive helper functions improves readability; preserve interfaces and error handling."
+    },
+    {
+      "id": "JS-FILE-SIZE-001",
+      "version": "1.0.0",
+      "category": "unnecessary_complexity",
+      "severity": "info",
+      "status": "active",
+      "explanation": "The file exceeds 500 lines, which may indicate mixed responsibilities or a candidate for modular review.",
+      "applicability": "Deterministic UTF-8 line count across committed JavaScript source files.",
+      "exceptions": "Generated lookup tables, protocol definitions, or tightly cohesive state tables may reasonably span more than 500 lines.",
+      "safety_risks": "Splitting a module carelessly can introduce circular imports, break exports, or alter module initialization order.",
+      "remediation": "Review module responsibilities and cohesion; any split must preserve public exports and initialization semantics."
+    },
+    {
+      "id": "JS-NAMING-001",
+      "version": "1.0.0",
+      "category": "meaningful_naming",
+      "severity": "info",
+      "status": "deferred",
+      "explanation": "Naming quality requires domain and call-site context that is not available to a local lexical heuristic.",
+      "applicability": "Deferred until evidence can distinguish public contracts, short-lived locals, and repository terminology.",
+      "exceptions": "Short names are often appropriate for indices, mathematical values, callbacks, and established APIs.",
+      "safety_risks": "Renaming can break imports, reflection, serialization, public APIs, or user-facing behavior.",
+      "remediation": null
+    },
+    {
+      "id": "JS-DOCUMENTATION-001",
+      "version": "1.0.0",
+      "category": "documentation_accuracy",
+      "severity": "info",
+      "status": "deferred",
+      "explanation": "Comment accuracy cannot be established from comment text alone.",
+      "applicability": "Deferred until a reviewer can compare comments with behavior and authoritative contracts.",
+      "exceptions": "Intent, security rationale, and non-obvious constraints may not be inferable from adjacent code.",
+      "safety_risks": "Deleting an apparently redundant comment can remove important security, compatibility, or operational context.",
+      "remediation": null
+    },
+    {
+      "id": "JS-IDIOM-001",
+      "version": "1.0.0",
+      "category": "idiomatic_patterns",
+      "severity": "info",
+      "status": "deferred",
+      "explanation": "Idiomatic choices depend on supported runtimes, APIs, and project conventions.",
+      "applicability": "Deferred until repository runtime and style evidence are available.",
+      "exceptions": "Defensive code and compatibility branches may be required by supported environments.",
+      "safety_risks": "A stylistic rewrite can change compatibility, error handling, or evaluation behavior.",
+      "remediation": null
+    },
+    {
+      "id": "JS-CONVENTION-001",
+      "version": "1.0.0",
+      "category": "repository_conventions",
+      "severity": "info",
+      "status": "deferred",
+      "explanation": "Project-specific consistency requires a trusted, explicit configuration or stable repository baseline.",
+      "applicability": "Deferred when no approved repository configuration is supplied.",
+      "exceptions": "Generated, vendored, legacy, and intentionally isolated code can follow different rules.",
+      "safety_risks": "Imposing guessed conventions can create churn or contradict project requirements.",
+      "remediation": null
+    }
+  ]
+}

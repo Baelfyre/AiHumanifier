@@ -1,0 +1,43 @@
+# @codebase_provenance_JEO
+[build-system]
+requires = [
+  "hatchling==1.29.0",
+  "packaging==26.4",
+  "pathspec==1.1.1",
+  "pluggy==1.7.0",
+  "trove-classifiers==2026.9.21.13",
+]
+build-backend = "hatchling.build"
+
+[project]
+name = "aihumanifier"
+version = "0.1.0.dev0"
+description = "Local, evidence-backed code quality diagnostics and reviewed refinement plans."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+syntax = ["tree-sitter==0.27.0", "tree-sitter-javascript==0.25.0"]
+mcp = ["mcp==2.3.0"]
+
+[project.scripts]
+aihumanifier = "aihumanifier.cli:main"
+aihumanifier-mcp = "aihumanifier.mcp_server:main"
+
+[dependency-groups]
+build = [
+  "hatchling==1.29.0",
+  "packaging==26.4",
+  "pathspec==1.1.1",
+  "pluggy==1.7.0",
+  "trove-classifiers==2026.9.21.13",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aihumanifier"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/aihumanifier", "tests", "docs", "assets", "examples", ".codex-plugin", "skills", "LICENSE", "README.md", "SKILL.md", "CHANGELOG.md", "pyproject.toml", "uv.lock"]
+

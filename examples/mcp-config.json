@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "aihumanifier": {
+      "command": "python",
+      "args": ["-m", "aihumanifier.mcp_server"],
+      "env": {
+        "AIHUMANIFIER_ALLOWED_ROOTS": "D:/src/approved-repositories"
+      }
+    }
+  }
+}
+

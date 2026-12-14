@@ -1,0 +1,21 @@
+{
+  "name": "aihumanifier",
+  "version": "0.1.0-dev.0",
+  "description": "Local, read-only, evidence-backed JavaScript code quality diagnostics, opt-in ASBE segmentation, and reviewed refinement plans.",
+  "license": "MIT",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "AiHumanifier",
+    "shortDescription": "Read-only JS quality review",
+    "longDescription": "Performs deterministic, read-only audits of committed JavaScript (.js, .cjs, .mjs) blobs at pinned commit IDs with scoped authorization, strict resource budgets, sanitized reporting, and opt-in AST-aware semantic block extraction (ASBE).",
+    "developerName": "AiHumanifier Contributors",
+    "category": "Code Quality",
+    "capabilities": [
+      "read-only-git-inventory",
+      "deterministic-javascript-diagnostics",
+      "evidence-backed-refinement-plans",
+      "opt-in-asbe-segmentation"
+    ],
+    "defaultPrompt": "Review an explicitly authorized synthetic JavaScript fixture locally; produce a sanitized report without modifying source."
+  }
+}

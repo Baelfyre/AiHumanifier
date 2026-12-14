@@ -1,0 +1,16 @@
+# @codebase_provenance_JEO
+.venv/
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+.coverage
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.aihumanifier-tmp/
+*.tmp
+.DS_Store
+Thumbs.db
