@@ -328,12 +328,359 @@ def audit_wall_guard(timeout_seconds: float = AUDIT_TIMEOUT_SECONDS) -> Iterator
             check_deadline(deadline, label="audit")
 
 
+_WIN_INVALID_HANDLE = wintypes.HANDLE(-1).value
+_WIN_FILE_LIST_DIRECTORY = 0x0001
+_WIN_FILE_READ_ATTRIBUTES = 0x0080
+_WIN_DELETE = 0x00010000
+_WIN_SYNCHRONIZE = 0x00100000
+_WIN_FILE_SHARE_READ = 0x00000001
+_WIN_FILE_SHARE_WRITE = 0x00000002
+_WIN_OPEN_EXISTING = 3
+_WIN_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+_WIN_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+_WIN_FILE_ATTRIBUTE_DIRECTORY = 0x0010
+_WIN_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
+_WIN_FILE_DIRECTORY_FILE = 0x00000001
+_WIN_FILE_SYNCHRONOUS_IO_NONALERT = 0x00000020
+_WIN_FILE_OPEN_REPARSE_POINT = 0x00200000
+_WIN_OBJ_CASE_INSENSITIVE = 0x00000040
+_WIN_STATUS_OBJECT_NAME_NOT_FOUND = 0xC0000034
+_WIN_ERROR_NO_MORE_FILES = 18
+_WIN_FILE_DISPOSITION_INFO = 4
+_WIN_FILE_ID_BOTH_DIR_INFO = 10
+_WIN_FILE_ID_BOTH_DIR_RESTART_INFO = 11
+
+
+class _WinUnicodeString(ctypes.Structure):
+    _fields_ = [
+        ("Length", wintypes.USHORT),
+        ("MaximumLength", wintypes.USHORT),
+        ("Buffer", wintypes.LPWSTR),
+    ]
+
+
+class _WinObjectAttributes(ctypes.Structure):
+    _fields_ = [
+        ("Length", wintypes.ULONG),
+        ("RootDirectory", wintypes.HANDLE),
+        ("ObjectName", ctypes.POINTER(_WinUnicodeString)),
+        ("Attributes", wintypes.ULONG),
+        ("SecurityDescriptor", ctypes.c_void_p),
+        ("SecurityQualityOfService", ctypes.c_void_p),
+    ]
+
+
+class _WinIoStatusBlock(ctypes.Structure):
+    _fields_ = [
+        ("Status", ctypes.c_long),
+        ("Information", ctypes.c_size_t),
+    ]
+
+
+class _WinFiletime(ctypes.Structure):
+    _fields_ = [
+        ("dwLowDateTime", wintypes.DWORD),
+        ("dwHighDateTime", wintypes.DWORD),
+    ]
+
+
+class _WinByHandleFileInfo(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", wintypes.DWORD),
+        ("ftCreationTime", _WinFiletime),
+        ("ftLastAccessTime", _WinFiletime),
+        ("ftLastWriteTime", _WinFiletime),
+        ("dwVolumeSerialNumber", wintypes.DWORD),
+        ("nFileSizeHigh", wintypes.DWORD),
+        ("nFileSizeLow", wintypes.DWORD),
+        ("nNumberOfLinks", wintypes.DWORD),
+        ("nFileIndexHigh", wintypes.DWORD),
+        ("nFileIndexLow", wintypes.DWORD),
+    ]
+
+
+class _WinFileDispositionInfo(ctypes.Structure):
+    _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
+
+
+_WIN_API_CACHE: tuple[Any, Any] | None = None
+
+
+def _win32_apis() -> tuple[Any, Any]:
+    global _WIN_API_CACHE
+    if _WIN_API_CACHE is not None:
+        return _WIN_API_CACHE
+    if os.name != "nt":
+        raise ScopeError("CLEANUP_INCOMPLETE: Windows handle APIs unavailable")
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    nt = ctypes.WinDLL("ntdll")
+
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(_WinByHandleFileInfo)]
+    k32.GetFileInformationByHandle.restype = wintypes.BOOL
+    k32.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    k32.SetFileInformationByHandle.restype = wintypes.BOOL
+    k32.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    k32.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    k32.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+
+    nt.NtOpenFile.argtypes = [
+        ctypes.POINTER(wintypes.HANDLE),
+        wintypes.DWORD,
+        ctypes.POINTER(_WinObjectAttributes),
+        ctypes.POINTER(_WinIoStatusBlock),
+        wintypes.ULONG,
+        wintypes.ULONG,
+    ]
+    nt.NtOpenFile.restype = ctypes.c_long
+
+    _WIN_API_CACHE = (k32, nt)
+    return _WIN_API_CACHE
+
+
+def _win_close_handle(handle: int | None) -> None:
+    if handle is None or handle == _WIN_INVALID_HANDLE:
+        return
+    try:
+        k32, _ = _win32_apis()
+        k32.CloseHandle(handle)
+    except OSError:
+        pass
+
+
+def _win_open_dir_root(path: Path, *, allow_delete: bool = False) -> int:
+    k32, _ = _win32_apis()
+    access = _WIN_FILE_LIST_DIRECTORY | _WIN_FILE_READ_ATTRIBUTES | _WIN_SYNCHRONIZE
+    if allow_delete:
+        access |= _WIN_DELETE
+    handle = k32.CreateFileW(
+        os.fspath(path),
+        access,
+        _WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_WRITE,
+        None,
+        _WIN_OPEN_EXISTING,
+        _WIN_FILE_FLAG_BACKUP_SEMANTICS | _WIN_FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if handle == _WIN_INVALID_HANDLE:
+        err = ctypes.get_last_error()
+        raise OSError(err, f"CreateFileW failed for {path} ({err})")
+    return int(handle)
+
+
+def _win_open_relative(parent_handle: int, name: str, *, access: int, share: int, options: int) -> int:
+    if not name or name in {".", ".."} or any(ch in name for ch in ("/", "\\", ":", "\x00")):
+        raise ScopeError("CLEANUP_INCOMPLETE: unsafe relative component")
+    _, nt = _win32_apis()
+    buf = ctypes.create_unicode_buffer(name)
+    us = _WinUnicodeString(len(name) * 2, (len(name) + 1) * 2, ctypes.cast(buf, wintypes.LPWSTR))
+    oa = _WinObjectAttributes(
+        ctypes.sizeof(_WinObjectAttributes),
+        parent_handle,
+        ctypes.pointer(us),
+        _WIN_OBJ_CASE_INSENSITIVE,
+        None,
+        None,
+    )
+    iosb = _WinIoStatusBlock()
+    out_handle = wintypes.HANDLE()
+    status = nt.NtOpenFile(ctypes.byref(out_handle), access, ctypes.byref(oa), ctypes.byref(iosb), share, options)
+    if status < 0:
+        unsigned = status & 0xFFFFFFFF
+        if unsigned == _WIN_STATUS_OBJECT_NAME_NOT_FOUND:
+            raise FileNotFoundError(name)
+        raise OSError(status, f"NtOpenFile failed: 0x{unsigned:08x}")
+    return int(out_handle.value)
+
+
+def _win_handle_info(handle: int) -> _WinByHandleFileInfo:
+    k32, _ = _win32_apis()
+    info = _WinByHandleFileInfo()
+    if not k32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+        err = ctypes.get_last_error()
+        raise OSError(err, f"GetFileInformationByHandle failed ({err})")
+    return info
+
+
+def _win_final_path(handle: int) -> str:
+    k32, _ = _win32_apis()
+    buf_len = 1024
+    while True:
+        buf = ctypes.create_unicode_buffer(buf_len)
+        needed = k32.GetFinalPathNameByHandleW(handle, buf, buf_len, 0)
+        if needed == 0:
+            err = ctypes.get_last_error()
+            raise OSError(err, f"GetFinalPathNameByHandleW failed ({err})")
+        if needed < buf_len:
+            raw = buf.value
+            return raw[4:] if raw.startswith("\\\\?\\") else raw
+        buf_len = needed + 1
+
+
+def _win_list_dir_handle(dir_handle: int) -> list[str]:
+    k32, _ = _win32_apis()
+    names: list[str] = []
+    buf_size = 16_384
+    buf = ctypes.create_string_buffer(buf_size)
+    info_class = _WIN_FILE_ID_BOTH_DIR_RESTART_INFO
+    while True:
+        if not k32.GetFileInformationByHandleEx(dir_handle, info_class, buf, buf_size):
+            err = ctypes.get_last_error()
+            if err == _WIN_ERROR_NO_MORE_FILES:
+                break
+            raise OSError(err, f"GetFileInformationByHandleEx failed ({err})")
+        info_class = _WIN_FILE_ID_BOTH_DIR_INFO
+        offset = 0
+        raw = buf.raw
+        while True:
+            next_entry = int.from_bytes(raw[offset : offset + 4], "little")
+            name_len = int.from_bytes(raw[offset + 60 : offset + 64], "little")
+            entry_name = raw[offset + 104 : offset + 104 + name_len].decode("utf-16-le")
+            if entry_name not in {".", ".."}:
+                names.append(entry_name)
+            if next_entry == 0:
+                break
+            offset += next_entry
+    return names
+
+
+def _win_delete_handle(handle: int) -> None:
+    k32, _ = _win32_apis()
+    disp = _WinFileDispositionInfo(True)
+    if not k32.SetFileInformationByHandle(handle, _WIN_FILE_DISPOSITION_INFO, ctypes.byref(disp), ctypes.sizeof(disp)):
+        err = ctypes.get_last_error()
+        raise OSError(err, f"SetFileInformationByHandle(FileDispositionInfo) failed ({err})")
+
+
+def _win_close_chain(handles: list[int]) -> None:
+    for handle in reversed(handles):
+        _win_close_handle(handle)
+
+
+def _win_open_dir_chain(
+    workspace: Path,
+    target_dir: Path,
+) -> tuple[list[int], _WinByHandleFileInfo, _WinByHandleFileInfo]:
+    """Open workspace and walk component-by-component to target_dir, keeping all handles pinned."""
+    if any(part.lower() == ".git" for part in workspace.parts) or any(part.lower() == ".git" for part in target_dir.parts):
+        raise ScopeError("CLEANUP_INCOMPLETE: recovery cannot enter .git metadata")
+    ws_abs = Path(os.path.abspath(os.fspath(workspace)))
+    target_abs = Path(os.path.abspath(os.fspath(target_dir)))
+    if _any_reparse_component(ws_abs):
+        raise ScopeError("CLEANUP_INCOMPLETE: recovery workspace or ancestor is a symlink or reparse point")
+    try:
+        rel = target_abs.relative_to(ws_abs)
+    except ValueError as exc:
+        raise ScopeError("CLEANUP_INCOMPLETE: recovery target is outside recovery workspace") from exc
+
+    handles: list[int] = []
+    try:
+        try:
+            ws_h = _win_open_dir_root(ws_abs)
+        except OSError as exc:
+            raise ScopeError("CLEANUP_INCOMPLETE: recovery workspace could not be pinned") from exc
+        handles.append(ws_h)
+        ws_info = _win_handle_info(ws_h)
+        if (
+            (ws_info.dwFileAttributes & _WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            or (ws_info.dwFileAttributes & _WIN_FILE_ATTRIBUTE_DIRECTORY) == 0
+        ):
+            raise ScopeError("CLEANUP_INCOMPLETE: invalid or reparse-point recovery workspace")
+        ws_final = _win_final_path(ws_h)
+        if any(part.lower() == ".git" for part in Path(ws_final).parts):
+            raise ScopeError("CLEANUP_INCOMPLETE: recovery workspace resolved inside .git")
+
+        cur_h = ws_h
+        cur_info = ws_info
+        dir_access = _WIN_FILE_LIST_DIRECTORY | _WIN_FILE_READ_ATTRIBUTES | _WIN_SYNCHRONIZE
+        dir_share = _WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_WRITE
+        dir_opts = _WIN_FILE_DIRECTORY_FILE | _WIN_FILE_OPEN_REPARSE_POINT | _WIN_FILE_SYNCHRONOUS_IO_NONALERT
+
+        for part in rel.parts:
+            if part.lower() == ".git":
+                raise ScopeError("CLEANUP_INCOMPLETE: recovery cannot enter .git metadata")
+            try:
+                next_h = _win_open_relative(cur_h, part, access=dir_access, share=dir_share, options=dir_opts)
+            except (OSError, FileNotFoundError) as exc:
+                raise ScopeError("CLEANUP_INCOMPLETE: symlink, reparse point, or missing component in recovery path") from exc
+            handles.append(next_h)
+            cur_h = next_h
+            cur_info = _win_handle_info(cur_h)
+            if (
+                (cur_info.dwFileAttributes & _WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                or (cur_info.dwFileAttributes & _WIN_FILE_ATTRIBUTE_DIRECTORY) == 0
+                or cur_info.dwVolumeSerialNumber != ws_info.dwVolumeSerialNumber
+            ):
+                raise ScopeError("CLEANUP_INCOMPLETE: recovery directory is linked, non-directory, or cross-volume")
+        return handles, cur_info, ws_info
+    except Exception:
+        _win_close_chain(handles)
+        raise
+
+
 @contextmanager
 def empty_run_scratch(path: Path) -> Iterator[None]:
     """Own only an exact empty directory. Never recursively delete unexpected data."""
     if is_reparse_or_symlink(path) or is_reparse_or_symlink(path.parent):
         raise ScopeError("CLEANUP_INCOMPLETE: scratch path cannot be a symlink or reparse point")
     path.mkdir(mode=0o700, exist_ok=False)
+    if os.name == "nt":
+        try:
+            scratch_h = _win_open_dir_root(path, allow_delete=True)
+        except OSError as exc:
+            raise ScopeError("CLEANUP_INCOMPLETE: run-owned scratch could not be pinned") from exc
+        try:
+            initial_info = _win_handle_info(scratch_h)
+            if (
+                (initial_info.dwFileAttributes & _WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                or (initial_info.dwFileAttributes & _WIN_FILE_ATTRIBUTE_DIRECTORY) == 0
+            ):
+                raise ScopeError("CLEANUP_INCOMPLETE: run-owned scratch is a reparse point or non-directory")
+            try:
+                yield
+            finally:
+                end = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
+                try:
+                    current_info = _win_handle_info(scratch_h)
+                    if (
+                        (current_info.dwFileAttributes & _WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                        or (current_info.dwFileAttributes & _WIN_FILE_ATTRIBUTE_DIRECTORY) == 0
+                        or (
+                            current_info.dwVolumeSerialNumber,
+                            current_info.nFileIndexHigh,
+                            current_info.nFileIndexLow,
+                        )
+                        != (
+                            initial_info.dwVolumeSerialNumber,
+                            initial_info.nFileIndexHigh,
+                            initial_info.nFileIndexLow,
+                        )
+                    ):
+                        raise ScopeError("CLEANUP_INCOMPLETE: run-owned scratch identity changed")
+                    check_deadline(end, label="scratch cleanup")
+                    if _win_list_dir_handle(scratch_h):
+                        raise ScopeError("CLEANUP_INCOMPLETE: run-owned scratch is not empty")
+                    _win_delete_handle(scratch_h)
+                    check_deadline(end, label="scratch cleanup")
+                except OSError as exc:
+                    raise ScopeError("CLEANUP_INCOMPLETE: run-owned scratch was not removed") from exc
+        finally:
+            _win_close_handle(scratch_h)
+        return
+
     initial = path.lstat()
     try:
         yield
@@ -441,104 +788,110 @@ def _recover_run_orphans_portable(
     orphan_pattern: re.Pattern[str],
     deadline: float,
 ) -> dict[str, Any]:
-    """Windows/portable bounded orphan recovery with reparse-point, hardlink, and directory-identity checks."""
-    if is_reparse_or_symlink(workspace) or not workspace.is_dir():
-        raise ScopeError("CLEANUP_INCOMPLETE: invalid recovery workspace")
-    if any(part.lower() == ".git" for part in workspace.parts):
-        raise ScopeError("CLEANUP_INCOMPLETE: recovery workspace cannot be inside .git")
-    ws_resolved = workspace.resolve(strict=True)
-    if is_reparse_or_symlink(report_parent) or not report_parent.is_dir():
-        raise ScopeError("CLEANUP_INCOMPLETE: invalid or linked report directory")
-    if any(part.lower() == ".git" for part in report_parent.parts):
-        raise ScopeError("CLEANUP_INCOMPLETE: recovery cannot enter .git metadata")
-    parent_resolved = report_parent.resolve(strict=True)
-    if parent_resolved != ws_resolved and ws_resolved not in parent_resolved.parents:
-        raise ScopeError("CLEANUP_INCOMPLETE: recovery target is outside recovery workspace")
-    if report_parent != workspace and _any_reparse_component(report_parent, stop_at=workspace):
-        raise ScopeError("CLEANUP_INCOMPLETE: symlink or reparse component in recovery path")
-
-    ws_stat = workspace.lstat()
-    parent_stat = os.stat(report_parent, follow_symlinks=False)
-    if not stat.S_ISDIR(parent_stat.st_mode) or parent_stat.st_dev != ws_stat.st_dev:
-        raise ScopeError("CLEANUP_INCOMPLETE: recovery directory device or type is unsafe")
+    """Windows handle-pinned, handle-relative bounded orphan recovery without path-based deletion."""
+    if os.name != "nt":
+        raise ScopeError("CLEANUP_INCOMPLETE: handle-confined recovery is unsupported on this platform")
 
     removed_orphans: list[str] = []
     rejected_entries: list[str] = []
     preserved_non_matching_count = 0
 
-    for name in os.listdir(report_parent):
-        check_deadline(deadline, label="orphan recovery")
-        if not orphan_pattern.fullmatch(name):
-            preserved_non_matching_count += 1
-            continue
-        candidate = report_parent / name
+    handles, parent_info, ws_info = _win_open_dir_chain(workspace, report_parent)
+    parent_h = handles[-1]
+    try:
         try:
-            st = os.stat(candidate, follow_symlinks=False)
-        except OSError:
-            rejected_entries.append(name)
-            continue
-        is_reparse = bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
-        if (
-            is_reparse
-            or stat.S_ISLNK(st.st_mode)
-            or not stat.S_ISREG(st.st_mode)
-            or st.st_nlink != 1
-            or st.st_dev != parent_stat.st_dev
-        ):
-            rejected_entries.append(name)
-            continue
-        cur_parent = os.stat(report_parent, follow_symlinks=False)
-        if (
-            bool(getattr(cur_parent, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
-            or not stat.S_ISDIR(cur_parent.st_mode)
-            or (cur_parent.st_dev, cur_parent.st_ino) != (parent_stat.st_dev, parent_stat.st_ino)
-        ):
-            raise ScopeError("CLEANUP_INCOMPLETE: report parent identity changed")
-        try:
-            os.unlink(candidate)
-            removed_orphans.append(name)
-        except OSError:
-            rejected_entries.append(name)
-
-    cur_parent = os.stat(report_parent, follow_symlinks=False)
-    if (cur_parent.st_dev, cur_parent.st_ino) != (parent_stat.st_dev, parent_stat.st_ino):
-        raise ScopeError("CLEANUP_INCOMPLETE: report parent identity changed")
+            names = _win_list_dir_handle(parent_h)
+        except OSError as exc:
+            raise ScopeError("CLEANUP_INCOMPLETE: report directory could not be enumerated") from exc
+        for name in names:
+            check_deadline(deadline, label="orphan recovery")
+            if not orphan_pattern.fullmatch(name):
+                preserved_non_matching_count += 1
+                continue
+            fh: int | None = None
+            try:
+                fh = _win_open_relative(
+                    parent_h,
+                    name,
+                    access=_WIN_DELETE | _WIN_FILE_READ_ATTRIBUTES | _WIN_SYNCHRONIZE,
+                    share=0,
+                    options=_WIN_FILE_OPEN_REPARSE_POINT | _WIN_FILE_SYNCHRONOUS_IO_NONALERT,
+                )
+            except (OSError, ScopeError):
+                rejected_entries.append(name)
+                continue
+            try:
+                try:
+                    info = _win_handle_info(fh)
+                except OSError:
+                    rejected_entries.append(name)
+                    continue
+                if (
+                    (info.dwFileAttributes & _WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    or (info.dwFileAttributes & _WIN_FILE_ATTRIBUTE_DIRECTORY) != 0
+                    or info.nNumberOfLinks != 1
+                    or info.dwVolumeSerialNumber != parent_info.dwVolumeSerialNumber
+                ):
+                    rejected_entries.append(name)
+                    continue
+                try:
+                    _win_delete_handle(fh)
+                    removed_orphans.append(name)
+                except OSError:
+                    rejected_entries.append(name)
+            finally:
+                _win_close_handle(fh)
+    finally:
+        _win_close_chain(handles)
 
     scratch_removed = False
     if scratch_path is not None:
         check_deadline(deadline, label="orphan recovery")
-        if any(part.lower() == ".git" for part in scratch_path.parts):
+        ws_abs = Path(os.path.abspath(os.fspath(workspace)))
+        scratch_abs = Path(os.path.abspath(os.fspath(scratch_path)))
+        if any(part.lower() == ".git" for part in scratch_abs.parts):
             raise ScopeError("CLEANUP_INCOMPLETE: scratch path cannot be inside .git")
-        try:
-            sp_parent_resolved = scratch_path.parent.resolve(strict=True)
-        except OSError:
-            sp_parent_resolved = None
-        if (
-            sp_parent_resolved is None
-            or (sp_parent_resolved != ws_resolved and ws_resolved not in sp_parent_resolved.parents)
-            or scratch_path.resolve(strict=False) == ws_resolved
-            or _any_reparse_component(scratch_path.parent, stop_at=workspace)
-        ):
+        if scratch_abs == ws_abs or ws_abs not in scratch_abs.parents:
             raise ScopeError("CLEANUP_INCOMPLETE: scratch path is outside recovery workspace")
+        sp_handles, _, sp_ws_info = _win_open_dir_chain(ws_abs, scratch_abs.parent)
+        sp_parent_h = sp_handles[-1]
+        sh: int | None = None
         try:
-            st = os.stat(scratch_path, follow_symlinks=False)
-        except FileNotFoundError:
-            st = None
-        except OSError:
-            rejected_entries.append(scratch_path.name)
-            st = None
-        if st is not None:
-            is_reparse = bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
-            if is_reparse or stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_dev != ws_stat.st_dev:
-                rejected_entries.append(scratch_path.name)
-            elif any(os.scandir(scratch_path)):
-                rejected_entries.append(scratch_path.name)
-            else:
+            try:
+                sh = _win_open_relative(
+                    sp_parent_h,
+                    scratch_abs.name,
+                    access=_WIN_DELETE | _WIN_FILE_LIST_DIRECTORY | _WIN_FILE_READ_ATTRIBUTES | _WIN_SYNCHRONIZE,
+                    share=0,
+                    options=_WIN_FILE_OPEN_REPARSE_POINT | _WIN_FILE_SYNCHRONOUS_IO_NONALERT,
+                )
+            except FileNotFoundError:
+                sh = None
+            except (OSError, ScopeError):
+                rejected_entries.append(scratch_abs.name)
+                sh = None
+            if sh is not None:
                 try:
-                    os.rmdir(scratch_path)
-                    scratch_removed = True
-                except OSError:
-                    rejected_entries.append(scratch_path.name)
+                    try:
+                        s_info = _win_handle_info(sh)
+                        is_dir = (s_info.dwFileAttributes & _WIN_FILE_ATTRIBUTE_DIRECTORY) != 0
+                        is_reparse = (s_info.dwFileAttributes & _WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                        same_vol = s_info.dwVolumeSerialNumber == sp_ws_info.dwVolumeSerialNumber
+                        is_empty = bool(is_dir and not is_reparse and same_vol and _win_list_dir_handle(sh) == [])
+                    except OSError:
+                        is_empty = False
+                    if not is_empty:
+                        rejected_entries.append(scratch_abs.name)
+                    else:
+                        try:
+                            _win_delete_handle(sh)
+                            scratch_removed = True
+                        except OSError:
+                            rejected_entries.append(scratch_abs.name)
+                finally:
+                    _win_close_handle(sh)
+        finally:
+            _win_close_chain(sp_handles)
 
     if rejected_entries:
         raise ScopeError(

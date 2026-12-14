@@ -267,6 +267,30 @@ class SecurityRemediation57Tests(unittest.TestCase):
         decoy_file = decoy_parent / orphan_name
         decoy_file.write_text("do-not-delete", encoding="utf-8")
 
+        if os.name == "nt":
+            import aihumanifier.security as sec
+
+            real_win_open = sec._win_open_relative
+            swapped = False
+
+            def racing_open(parent_h, name, **kwargs):
+                nonlocal swapped
+                if not swapped and name == "reports":
+                    swapped = True
+                    report_parent.rename(old_parent)
+                    make_dir_junction_or_symlink(report_parent, decoy_parent)
+                return real_win_open(parent_h, name, **kwargs)
+
+            self.addCleanup(remove_dir_junction_or_symlink, report_parent)
+            with patch("aihumanifier.security._win_open_relative", side_effect=racing_open):
+                with self.assertRaisesRegex(ScopeError, "CLEANUP_INCOMPLETE"):
+                    recover_run_orphans(ws_dir, report_parent=report_parent, run_id=run_id)
+            remove_dir_junction_or_symlink(report_parent)
+            self.assertTrue(swapped)
+            self.assertTrue((old_parent / orphan_name).exists())
+            self.assertTrue(decoy_file.exists())
+            return
+
         real_os_stat = os.stat
         swapped = False
 
