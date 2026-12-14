@@ -15,7 +15,13 @@ from typing import Any
 
 from .contracts import AnalysisReport
 from .errors import InputError, ScopeError
-from .security import CLEANUP_TIMEOUT_SECONDS, check_deadline, has_secret_indicator, safe_repo_path
+from .security import (
+    CLEANUP_TIMEOUT_SECONDS,
+    check_deadline,
+    has_secret_indicator,
+    is_reparse_or_symlink,
+    safe_repo_path,
+)
 
 MAX_REPORT_BYTES = 4 * 1_048_576
 MAX_FREE_TEXT_CHARS = 1024
@@ -1002,8 +1008,8 @@ def write_report_file(
     if run_id is not None and (not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id)):
         raise InputError("run_id must be a lowercase 16-64 character hex identifier")
     raw_destination = Path(path).expanduser()
-    if raw_destination.is_symlink():
-        raise InputError("report destination cannot be a symbolic link")
+    if is_reparse_or_symlink(raw_destination) or is_reparse_or_symlink(raw_destination.parent):
+        raise InputError("report destination cannot be a symbolic link or reparse point")
     destination = raw_destination.resolve(strict=False)
     if any(part.lower() == ".git" for part in destination.parts):
         raise ScopeError("reports cannot be written inside .git metadata")
@@ -1141,7 +1147,10 @@ def parse_strict_json_object(
 
 
 def load_json_file(path: str | os.PathLike[str], *, max_bytes: int = MAX_REPORT_BYTES) -> dict[str, Any]:
-    candidate = Path(path).expanduser().resolve(strict=True)
+    raw_path = Path(path).expanduser()
+    if is_reparse_or_symlink(raw_path):
+        raise InputError("input cannot be a symbolic link or reparse point")
+    candidate = raw_path.resolve(strict=True)
     if not candidate.is_file():
         raise InputError("input must be a regular JSON file")
     if candidate.stat().st_size > max_bytes:

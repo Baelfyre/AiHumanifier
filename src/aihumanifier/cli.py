@@ -5,55 +5,77 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
 from .analyzer import analyze_inventory, refinement_plan
-from .authorization import validate_request
-from .security import AUDIT_TIMEOUT_SECONDS, audit_wall_guard, check_deadline, empty_run_scratch, recover_run_orphans
+from .authorization import build_audit_scope
 from .comparison import compare_prediction_reports
 from .contracts import AnalysisReport
 from .detectors import detector_status
 from .errors import AiHumanifierError, InputError
-from .inventory import inventory_git
+from .inventory import inventory_git, resolve_head_commit
 from .reporting import load_json_file, render_markdown, to_json_bytes, validate_report_document, write_report_file
+from .security import (
+    AUDIT_TIMEOUT_SECONDS,
+    audit_wall_guard,
+    check_deadline,
+    is_reparse_or_symlink,
+    recover_run_orphans,
+)
 from .validation import summarize_validation_manifest
 
 
-def _analysis_report(args: argparse.Namespace, request: dict, deadline: float) -> AnalysisReport:
-    inventory = inventory_git(
+def _resolve_target_commit(args: argparse.Namespace, deadline: float) -> str:
+    if args.commit is not None:
+        return args.commit
+    return resolve_head_commit(
         args.root,
-        args.commit,
-        mode=args.mode,
-        sample_count=args.sample_count,
         allowed_roots=args.allowed_root,
-        authorization=request,
+        require_allowlist=False,
         deadline=deadline,
     )
-    scope = validate_request(request, args.root, args.commit)
-    with empty_run_scratch(scope.scratch):
-        report = analyze_inventory(inventory, include_asbe=args.asbe, deadline=deadline)
-    if "synthetic_render_qualification" in request:
-        if not args.asbe or args.command not in {"audit", "analyze"} or report.asbe is None:
-            raise InputError("synthetic context qualification requires audit/analyze with --asbe")
-        from .context_qualification import qualify_context
-        report.asbe["context_qualification"] = qualify_context(inventory, request, args.root, args.commit, deadline=deadline)
+
+
+def _analysis_report(args: argparse.Namespace, commit_id: str, deadline: float) -> tuple[AnalysisReport, str]:
+    inventory = inventory_git(
+        args.root,
+        commit_id,
+        mode=args.mode,
+        sample_count=args.sample_count,
+        include_paths=args.include,
+        exclude_paths=args.exclude,
+        allowed_roots=args.allowed_root,
+        require_allowlist=False,
+        deadline=deadline,
+    )
+    scope = build_audit_scope(
+        args.root,
+        inventory.source_commit,
+        include_paths=args.include,
+        exclude_paths=args.exclude,
+    )
+    report = analyze_inventory(inventory, include_asbe=args.asbe, deadline=deadline)
     check_deadline(deadline)
-    return AnalysisReport(
-        schema_version=report.schema_version,
-        tool_version=report.tool_version,
-        source_commit=report.source_commit,
-        source_tree=report.source_tree,
-        repository_name=report.repository_name,
-        inventory=report.inventory,
-        parser_capability=report.parser_capability,
-        files=report.files,
-        findings=report.findings,
-        limitations=report.limitations,
-        detectors=tuple(detector_status()),
-        asbe=report.asbe,
+    return (
+        AnalysisReport(
+            schema_version=report.schema_version,
+            tool_version=report.tool_version,
+            source_commit=report.source_commit,
+            source_tree=report.source_tree,
+            repository_name=report.repository_name,
+            inventory=report.inventory,
+            parser_capability=report.parser_capability,
+            files=report.files,
+            findings=report.findings,
+            limitations=report.limitations,
+            detectors=tuple(detector_status()),
+            asbe=report.asbe,
+        ),
+        scope.scope_id[:16],
     )
 
 
@@ -64,9 +86,14 @@ def _output(
     *,
     deadline: float | None = None,
     run_id: str | None = None,
+    source_commit: str | None = None,
+    findings_count: int | None = None,
 ) -> None:
     if args.output:
-        destination = Path(args.output).expanduser().resolve(strict=False)
+        raw_dest = Path(args.output).expanduser()
+        if is_reparse_or_symlink(raw_dest) or is_reparse_or_symlink(raw_dest.parent):
+            raise InputError("report destination cannot be a symbolic link or reparse point")
+        destination = raw_dest.resolve(strict=False)
         if repository is not None:
             root = Path(repository).expanduser().resolve(strict=True)
             if destination == root or root in destination.parents:
@@ -74,30 +101,37 @@ def _output(
         if isinstance(value, bytes):
             content = value
         elif isinstance(value, str):
-            content = value.encode("utf-8")
+            content = (value if value.endswith("\n") else value + "\n").encode("utf-8")
         else:
             content = to_json_bytes(value)
         check_deadline(deadline)
-        write_report_file(destination, content, overwrite=args.overwrite, run_id=run_id)
-        if repository is None:
-            print(destination)
-        else:
-            print("Local sanitized report written")
+        written = write_report_file(destination, content, overwrite=args.overwrite, run_id=run_id)
+        receipt: dict[str, Any] = {
+            "status": "ok",
+            "output_path": os.fspath(written),
+        }
+        if source_commit is not None:
+            receipt["source_commit"] = source_commit
+        if findings_count is not None:
+            receipt["findings_count"] = findings_count
+        sys.stdout.buffer.write((json.dumps(receipt, sort_keys=True) + "\n").encode("utf-8"))
+        sys.stdout.buffer.flush()
         return
     if isinstance(value, bytes):
         sys.stdout.buffer.write(value)
     elif isinstance(value, str):
-        sys.stdout.write(value)
-        if not value.endswith("\n"):
-            sys.stdout.write("\n")
+        text = value if value.endswith("\n") else value + "\n"
+        sys.stdout.buffer.write(text.encode("utf-8"))
     else:
         sys.stdout.buffer.write(to_json_bytes(value))
+    sys.stdout.buffer.flush()
 
 
 def _analysis_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--request", required=True, help="explicit v1.2 synthetic audit authorization JSON")
     parser.add_argument("--root", required=True, help="local Git worktree root")
-    parser.add_argument("--commit", required=True, help="full commit object ID, not a branch or tag")
+    parser.add_argument("--commit", help="full 40/64-char commit ID (defaults to verified HEAD commit ID)")
+    parser.add_argument("--include", action="append", default=None, help="repository-relative include prefix (repeatable)")
+    parser.add_argument("--exclude", action="append", default=None, help="repository-relative exclude prefix (repeatable)")
     parser.add_argument("--mode", choices=("full", "sampled"), default="full")
     parser.add_argument("--sample-count", type=int, default=100)
     parser.add_argument(
@@ -140,42 +174,54 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--output")
     report.add_argument("--overwrite", action="store_true")
     recover = commands.add_parser("recover", help="recover run-owned orphan temp files and empty scratch")
-    recover.add_argument("--request", required=True, help="explicit v1.2 synthetic audit authorization JSON")
-    recover.add_argument("--root", required=True, help="local Git worktree root")
-    recover.add_argument("--commit", required=True, help="full commit object ID, not a branch or tag")
+    recover.add_argument("--dir", required=True, help="workspace directory containing run-owned orphan temp files")
+    recover.add_argument("--run-id", required=True, help="16-64 character lowercase hex run identifier")
+    recover.add_argument("--scratch", help="optional empty run-owned scratch directory inside --dir")
     return parser
 
 
-def _run(args: argparse.Namespace) -> int:
+def _run(args: argparse.Namespace, deadline: float | None = None) -> int:
     if args.command in {"audit", "analyze", "critique", "refine"}:
-        deadline = time.monotonic() + AUDIT_TIMEOUT_SECONDS
-        request = load_json_file(args.request, max_bytes=65536)
-        scope = validate_request(request, args.root, args.commit)
-        if args.output is not None and Path(args.output) != scope.report_path:
-            raise InputError("output does not match authorized report destination")
-        args.output = str(scope.report_path)
-        report = _analysis_report(args, request, deadline)
+        active_deadline = time.monotonic() + AUDIT_TIMEOUT_SECONDS if deadline is None else deadline
+        commit_id = _resolve_target_commit(args, active_deadline)
+        report, run_id = _analysis_report(args, commit_id, active_deadline)
         if args.command == "refine":
-            result = refinement_plan(report)
+            result: Any = refinement_plan(report)
         elif args.command == "critique":
             result = render_markdown(report)
         else:
             result = report.to_dict()
-        if validate_request(request, args.root, args.commit) != scope:
-            raise InputError("authorized scope changed before report publication")
-        _output(result, args, args.root, deadline=deadline, run_id=scope.scope_id[:16])
+        _output(
+            result,
+            args,
+            args.root,
+            deadline=active_deadline,
+            run_id=run_id,
+            source_commit=report.source_commit,
+            findings_count=len(report.findings),
+        )
         return 0
 
     if args.command == "recover":
-        request = load_json_file(args.request, max_bytes=65536)
-        scope = validate_request(request, args.root, args.commit, allow_existing_scratch=True)
+        raw_dir = Path(args.dir).expanduser()
+        if is_reparse_or_symlink(raw_dir):
+            raise InputError("recovery directory cannot be a symbolic link or reparse point")
+        workspace = raw_dir.resolve(strict=True)
+        scratch_path: Path | None = None
+        if args.scratch is not None:
+            raw_scratch = Path(args.scratch).expanduser()
+            if is_reparse_or_symlink(raw_scratch):
+                scratch_path = raw_scratch
+            else:
+                scratch_path = raw_scratch.resolve(strict=False)
         summary = recover_run_orphans(
-            scope.workspace,
-            report_parent=scope.report_path.parent,
-            run_id=scope.scope_id[:16],
-            scratch_path=scope.scratch,
+            workspace,
+            report_parent=workspace,
+            run_id=args.run_id,
+            scratch_path=scratch_path,
         )
-        print(json.dumps(summary, sort_keys=True))
+        sys.stdout.buffer.write((json.dumps(summary, sort_keys=True) + "\n").encode("utf-8"))
+        sys.stdout.buffer.flush()
         return 0
 
     if args.command == "validate":
@@ -207,20 +253,22 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.command in {"audit", "analyze", "critique", "refine"}:
-            with audit_wall_guard():
-                return _run(args)
+            with audit_wall_guard() as deadline:
+                return _run(args, deadline)
         return _run(args)
     except AiHumanifierError as exc:
-        print(f"aihumanifier: {exc}", file=sys.stderr)
+        sys.stderr.buffer.write(f"aihumanifier: {exc}\n".encode("utf-8", errors="replace"))
+        sys.stderr.buffer.flush()
         return 2
     except OSError as exc:
-        print(f"aihumanifier: local I/O failed ({type(exc).__name__})", file=sys.stderr)
+        sys.stderr.buffer.write(f"aihumanifier: local I/O failed ({type(exc).__name__})\n".encode("utf-8", errors="replace"))
+        sys.stderr.buffer.flush()
         return 2
     except (json.JSONDecodeError, UnicodeError, RecursionError) as exc:
-        print(f"aihumanifier: invalid input ({type(exc).__name__})", file=sys.stderr)
+        sys.stderr.buffer.write(f"aihumanifier: invalid input ({type(exc).__name__})\n".encode("utf-8", errors="replace"))
+        sys.stderr.buffer.flush()
         return 2
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

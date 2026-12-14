@@ -1,45 +1,90 @@
+# @codebase_provenance_JEO
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
 import unittest
+from pathlib import Path
+
+from aihumanifier.analyzer import analyze_inventory
+from aihumanifier.authorization import build_audit_scope
 from aihumanifier.context_qualification import qualify_context
+from aihumanifier.errors import InputError, ScopeError
 from aihumanifier.inventory import inventory_git
-from aihumanifier.errors import ScopeError,InputError
-from tests.helpers import make_repository,make_request
+from tests.helpers import make_repository
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
 
 class ContextQualificationTests(unittest.TestCase):
-    def test_scoped_metrics_and_rejections(self):
-        temp,root,commit=make_repository({"src/a.js":"function helper(x) { return x + 1; }\nfunction target(x) { return helper(x); }\n","outside.js":"const ignored = 3;"})
+    def test_scoped_metrics_and_rejections(self) -> None:
+        temp, root, commit = make_repository(
+            {
+                "src/a.js": "function helper(x) { return x + 1; }\nfunction target(x) { return helper(x); }\n",
+                "outside.js": "const ignored = 3;",
+            }
+        )
         self.addCleanup(temp.cleanup)
-        request=make_request(root,commit,include=["src"])
-        config={"mode":"in_memory_metrics_only","path":"src/a.js","start_byte":36,"byte_budget":4096}
-        config["start_byte"]=len("function helper(x) { return x + 1; }\n".encode())
-        request["synthetic_render_qualification"]=config
-        def inv(): return inventory_git(root,commit,authorization=request,allowed_roots=[root])
-        inventory=inv()
-        metrics=qualify_context(inventory,request,root,commit)
-        self.assertEqual(metrics["selected_blocks"],2)
-        self.assertEqual(metrics["count_kind"],"estimated")
-        self.assertFalse(metrics["model_delivery"])
-        self.assertEqual(metrics,qualify_context(inventory,request,root,commit))
-        config["byte_budget"]=1
-        with self.assertRaises(ScopeError): qualify_context(inventory,request,root,commit)
-        with self.assertRaises(InputError): qualify_context(inv(),request,root,commit)
-        config["path"]="outside.js"
-        with self.assertRaises(ScopeError): qualify_context(inv(),request,root,commit)
+        scope = build_audit_scope(root, commit, include_paths=["src"])
+        start_byte = len(b"function helper(x) { return x + 1; }\n")
 
-    def test_cli_metrics_only(self):
-        import json, os, subprocess, sys
-        temp,root,commit=make_repository({"src/a.js":"function helper(x) { return x + 1; }\nfunction target(x) { return helper(x); }\n"})
+        inv = inventory_git(root, commit, include_paths=["src"], allowed_roots=[root])
+        metrics = qualify_context(inv, path="src/a.js", start_byte=start_byte, byte_budget=4096, scope=scope)
+        self.assertEqual(metrics["selected_blocks"], 2)
+        self.assertEqual(metrics["count_kind"], "estimated")
+        self.assertFalse(metrics["model_delivery"])
+        self.assertEqual(metrics, qualify_context(inv, path="src/a.js", start_byte=start_byte, byte_budget=4096, scope=scope))
+
+        other_scope = build_audit_scope(root, commit, include_paths=["."])
+        with self.assertRaises(ScopeError):
+            qualify_context(inv, path="src/a.js", start_byte=start_byte, byte_budget=4096, scope=other_scope)
+        with self.assertRaises(InputError):
+            qualify_context(inv, path="src/a.js", start_byte=start_byte, byte_budget=1, scope=scope)
+        with self.assertRaises(ScopeError):
+            qualify_context(inv, path="outside.js", start_byte=0, byte_budget=4096, scope=scope)
+
+    def test_cli_asbe_sanitized_no_source_leakage(self) -> None:
+        temp, root, commit = make_repository(
+            {"src/a.js": "function helper(x) { return x + 1; }\nfunction target(x) { return helper(x); }\n"}
+        )
         self.addCleanup(temp.cleanup)
-        request=make_request(root,commit,include=["src"])
-        request["synthetic_render_qualification"]={"mode":"in_memory_metrics_only","path":"src/a.js","start_byte":len("function helper(x) { return x + 1; }\n".encode()),"byte_budget":4096}
-        request_path=root.parent/"run"/"request.json"
-        request_path.write_text(json.dumps(request))
-        args=[sys.executable,"-m","aihumanifier","audit","--root",str(root),"--commit",commit,"--allowed-root",str(root),"--request",str(request_path)]
-        denied=subprocess.run(args,capture_output=True,text=True)
-        self.assertNotEqual(denied.returncode,0)
-        result=subprocess.run(args+["--asbe"],capture_output=True,text=True)
-        self.assertEqual(result.returncode,0,result.stderr)
-        output=(root.parent/"run"/"report.json").read_text()
-        self.assertNotIn("function target",output)
-        self.assertNotIn("return helper",output)
-        self.assertEqual(json.loads(output)["asbe"]["context_qualification"]["selected_blocks"],2)
-        self.assertFalse((root.parent/"run"/"scratch").exists())
+        out_json = root.parent / "run" / "asbe-report.json"
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.fspath(REPO_ROOT / "src")
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "aihumanifier",
+                "audit",
+                "--root",
+                os.fspath(root),
+                "--commit",
+                commit,
+                "--allowed-root",
+                os.fspath(root),
+                "--asbe",
+                "--output",
+                os.fspath(out_json),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = out_json.read_text(encoding="utf-8")
+        self.assertNotIn("function target", output)
+        self.assertNotIn("return helper", output)
+        parsed = json.loads(output)
+        self.assertTrue(parsed["asbe"]["enabled"])
+        self.assertTrue(parsed["asbe"]["coverage_verified_all"])
+        self.assertGreaterEqual(parsed["asbe"]["total_blocks"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

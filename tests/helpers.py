@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -38,20 +39,33 @@ def git_status(root: Path) -> bytes:
     ).stdout
 
 
+def make_dir_junction_or_symlink(link_path: Path, target_dir: Path) -> None:
+    """Create a directory junction on Windows or directory symlink on POSIX without admin."""
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", os.fspath(link_path), os.fspath(target_dir)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    else:
+        link_path.symlink_to(target_dir, target_is_directory=True)
 
-def make_request(root: Path, commit: str, *, report: Path | None = None, include: list[str] | None = None, exclude: list[str] | None = None) -> dict:
-    from datetime import date, timedelta
-    from aihumanifier.authorization import ATTESTATIONS
-    workspace = (report.parent if report is not None else root.parent / "run")
-    return {
-        "schema_version": "1.2", "purpose": "code_quality_audit", "operation": "audit_only",
-        "target": {"repository_path": str(root), "commit_id": commit, "include_paths": include if include is not None else ["."], "exclude_paths": exclude or []},
-        "execution": {"workspace_root": str(workspace), "scratch_root": str(workspace / "scratch"), "report_path": str(report or workspace / "report.json"), "mode": "local_report_only", "runtime_profile": "qualified-offline-linux-512m"},
-        "authorization": {"category": "owned", "rights_basis": "test-created synthetic fixture", "can_access": True, "can_review": True, "can_modify": True, **ATTESTATIONS, "confidentiality_constraints": "synthetic only", "accepted_terms_version": "1.2", "data_classification": "synthetic"},
-        "data_handling": {"external_disclosure": "denied", "persistent_output": "sanitized_report_only", "cleanup": "required_on_all_exit_paths", "report_purpose": "synthetic regression", "report_access_owner": "fixture custodian", "report_recipients": ["fixture custodian"], "report_retention": {"mode": "user_managed", "review_or_delete_by": (date.today() + timedelta(days=1)).isoformat(), "deletion_responsibility": "fixture custodian", "automatic_deletion": False}, "host_mode": "local_cli_core", "incident_contact": "fixture custodian"},
-    }
+
+def remove_dir_junction_or_symlink(link_path: Path) -> None:
+    """Safely remove a directory link without removing target contents."""
+    if not link_path.exists() and not link_path.is_symlink():
+        return
+    if os.name == "nt":
+        try:
+            os.rmdir(link_path)
+        except OSError:
+            link_path.unlink(missing_ok=True)
+    else:
+        link_path.unlink(missing_ok=True)
 
 
 def authorized_inventory(root: Path, commit: str, **kwargs):
     from aihumanifier.inventory import inventory_git
-    return inventory_git(root, commit, authorization=make_request(root, commit), allowed_roots=[root], **kwargs)
+
+    return inventory_git(root, commit, allowed_roots=[root], **kwargs)

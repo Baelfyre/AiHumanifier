@@ -9,7 +9,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from aihumanifier.analyzer import analyze_inventory
-from aihumanifier.contracts import InventoryEntry, InventoryResult, SourceUnit
 from aihumanifier.errors import InputError, ScopeError
 from aihumanifier.inventory import inventory_git
 from aihumanifier.reporting import MAX_REPORT_BYTES, render_markdown, sanitize_report_data, to_json_bytes, write_report_file
@@ -21,7 +20,12 @@ from aihumanifier.security import (
     validate_authorized_root,
     validate_repository_ownership,
 )
-from tests.helpers import authorized_inventory, make_repository, make_request
+from tests.helpers import (
+    authorized_inventory,
+    make_dir_junction_or_symlink,
+    make_repository,
+    remove_dir_junction_or_symlink,
+)
 
 
 class SecurityControlsTests(unittest.TestCase):
@@ -38,7 +42,7 @@ class SecurityControlsTests(unittest.TestCase):
 
         with patch.dict(os.environ, {"AIHUMANIFIER_ALLOWED_ROOTS": outside.name}):
             with self.assertRaises(ScopeError):
-                inventory_git(root, commit, authorization=make_request(root, commit))
+                inventory_git(root, commit)
 
         result = authorized_inventory(root, commit)
         self.assertEqual(result.selected_files, 1)
@@ -60,13 +64,24 @@ class SecurityControlsTests(unittest.TestCase):
         with self.assertRaises(ScopeError):
             authorized_inventory(root, commit)
 
-    @unittest.skipUnless(hasattr(os, "geteuid"), "POSIX UID check required")
-    def test_repository_ownership_mismatch_fails_closed(self) -> None:
+    def test_repository_ownership_and_reparse_integrity(self) -> None:
         temporary, root, _commit = make_repository({"src/app.js": "export const ok = 1;\n"})
         self.addCleanup(temporary.cleanup)
-        validate_repository_ownership(root, expected_uid=os.geteuid())
+        validate_repository_ownership(root)
+
+        if hasattr(os, "geteuid"):
+            validate_repository_ownership(root, expected_uid=os.geteuid())
+            with self.assertRaises(ScopeError):
+                validate_repository_ownership(root, expected_uid=os.geteuid() + 1)
+
+        # Reparse/symlink root rejected fail-closed
+        outside = tempfile.TemporaryDirectory(prefix="aihumanifier-link-root-")
+        self.addCleanup(outside.cleanup)
+        linked_root = Path(outside.name) / "linked-repo"
+        make_dir_junction_or_symlink(linked_root, root)
+        self.addCleanup(remove_dir_junction_or_symlink, linked_root)
         with self.assertRaises(ScopeError):
-            validate_repository_ownership(root, expected_uid=os.geteuid() + 1)
+            validate_authorized_root(linked_root)
 
     def test_resource_limits_time_memory_and_output(self) -> None:
         with self.assertRaises(ScopeError):
@@ -140,11 +155,13 @@ class SecurityControlsTests(unittest.TestCase):
             b"}\n"
         )
         long_source = b"\n".join(f"const line{i} = {i};".encode("utf-8") for i in range(505)) + b"\n"
-        temporary, root, commit = make_repository({
-            "src/deep.js": deep_source,
-            "src/long.js": long_source,
-            "src/small.js": "export const x = 1;\n",
-        })
+        temporary, root, commit = make_repository(
+            {
+                "src/deep.js": deep_source,
+                "src/long.js": long_source,
+                "src/small.js": "export const x = 1;\n",
+            }
+        )
         self.addCleanup(temporary.cleanup)
         inv = authorized_inventory(root, commit)
         report = analyze_inventory(inv)

@@ -1,12 +1,12 @@
 # @codebase_provenance_JEO
-"""Adversarial regression tests for AIHUMANIFIER-SECURITY-REMEDIATION-57."""
+"""Adversarial regression tests for AIHUMANIFIER-SECURITY-REMEDIATION-57 (native Windows + POSIX)."""
 
 from __future__ import annotations
 
 import copy
 import json
 import os
-import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,15 +15,20 @@ from pathlib import Path
 from unittest.mock import patch
 
 from aihumanifier.analyzer import analyze_inventory, refinement_plan
-from aihumanifier.authorization import validate_request
+from aihumanifier.authorization import build_audit_scope
 from aihumanifier.comparison import compare_prediction_reports
 from aihumanifier.context_qualification import qualify_context
 from aihumanifier.errors import ScopeError
 from aihumanifier.inventory import inventory_git
-from aihumanifier.reporting import _cell, render_markdown, to_json_bytes, write_report_file
+from aihumanifier.reporting import _cell, render_markdown, to_json_bytes
 from aihumanifier.security import recover_run_orphans
 from aihumanifier.validation import summarize_validation_manifest
-from tests.helpers import authorized_inventory, make_repository, make_request
+from tests.helpers import (
+    authorized_inventory,
+    make_dir_junction_or_symlink,
+    make_repository,
+    remove_dir_junction_or_symlink,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -32,11 +37,12 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = os.fspath(REPO_ROOT / "src") + os.pathsep + os.fspath(REPO_ROOT)
     return subprocess.run(
-        [sys.executable, "-m", "aihumanifier", *args],
+        [sys.executable, "-B", "-m", "aihumanifier", *args],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
 
@@ -54,11 +60,9 @@ class SecurityRemediation57Tests(unittest.TestCase):
     def test_sec_51_001_rejects_untrusted_metadata_and_pattern_evasion(self) -> None:
         report_dict, plan_dict, commit = self._sample_analysis_and_plan()
 
-        # Legitimate reports serialize cleanly
         self.assertIn(b'"schema_version": "0.1"', to_json_bytes(report_dict))
         self.assertIn(b'"plans"', to_json_bytes(plan_dict))
 
-        # 1. Untrusted tool_version and repository_name
         bad_ver = copy.deepcopy(report_dict)
         bad_ver["tool_version"] = "function leak(){return 1;}"
         with self.assertRaises(ScopeError):
@@ -75,7 +79,6 @@ class SecurityRemediation57Tests(unittest.TestCase):
         with self.assertRaises(ScopeError):
             to_json_bytes(mismatch_repo)
 
-        # 2. Untrusted parse fields
         bad_parse_status = copy.deepcopy(report_dict)
         bad_parse_status["files"][0]["parse"]["status"] = "custom_status"
         with self.assertRaises(ScopeError):
@@ -86,7 +89,6 @@ class SecurityRemediation57Tests(unittest.TestCase):
         with self.assertRaises(ScopeError):
             to_json_bytes(bad_parse_msg)
 
-        # 3. One-line code outside _SOURCE_BEARING_PATTERNS in limitations, findings, and detectors
         for payload in ("fetch('https://evil.example')", "x = a + b", "eval(atob('YWJj'))"):
             bad_lim = copy.deepcopy(report_dict)
             bad_lim["limitations"] = [payload]
@@ -131,7 +133,6 @@ class SecurityRemediation57Tests(unittest.TestCase):
         with self.assertRaises(ScopeError):
             to_json_bytes(bad_det_reason)
 
-        # 4. ASBE metadata fields
         bad_asbe_status = copy.deepcopy(report_dict)
         bad_asbe_status["asbe"]["render_status"] = "arbitrary text"
         with self.assertRaises(ScopeError):
@@ -142,7 +143,6 @@ class SecurityRemediation57Tests(unittest.TestCase):
         with self.assertRaises(ScopeError):
             to_json_bytes(bad_sym)
 
-        # 5. RefinementPlan, ValidationSummary, ComparisonReport semantic checks
         if plan_dict["plans"]:
             bad_plan = copy.deepcopy(plan_dict)
             bad_plan["plans"][0]["proposal"] = "eval(atob('YWJj'))"
@@ -180,48 +180,36 @@ class SecurityRemediation57Tests(unittest.TestCase):
             "src/sample.js": "function nested(a) { return a ? (a > 1 ? 1 : 2) : 0; }\n",
         })
         self.addCleanup(temporary.cleanup)
-        req = make_request(root, commit)
-        req["synthetic_render_qualification"] = {
-            "mode": "in_memory_metrics_only",
-            "path": "src/sample.js",
-            "start_byte": 0,
-            "byte_budget": 4096,
-        }
-        inv = inventory_git(root, commit, authorization=req, allowed_roots=[root])
+        scope = build_audit_scope(root, commit)
+        inv = inventory_git(root, commit, allowed_roots=[root])
         report = analyze_inventory(inv, include_asbe=True).to_dict()
 
-        # Legitimate qualify_context result with model_delivery=False passes
-        cq = qualify_context(inv, req, root, commit)
+        cq = qualify_context(inv, path="src/sample.js", start_byte=0, byte_budget=4096, scope=scope)
         report_with_cq = copy.deepcopy(report)
         report_with_cq["asbe"]["context_qualification"] = cq
         self.assertIn(b'"model_delivery": false', to_json_bytes(report_with_cq))
 
-        # Forged segment.renderable = True
         bad_renderable = copy.deepcopy(report)
         bad_renderable["asbe"]["files"][0]["segments"][0]["renderable"] = True
         with self.assertRaisesRegex(ScopeError, "renderable"):
             to_json_bytes(bad_renderable)
 
-        # Forged segment.rendered_budget_verified = True
         bad_budget = copy.deepcopy(report)
         bad_budget["asbe"]["files"][0]["segments"][0]["rendered_budget_verified"] = True
         with self.assertRaisesRegex(ScopeError, "rendered_budget_verified"):
             to_json_bytes(bad_budget)
 
-        # Forged context_qualification.model_delivery = True
         bad_delivery = copy.deepcopy(report_with_cq)
         bad_delivery["asbe"]["context_qualification"]["model_delivery"] = True
         with self.assertRaisesRegex(ScopeError, "model_delivery"):
             to_json_bytes(bad_delivery)
 
-        # Unapproved qualification_mode
         bad_mode = copy.deepcopy(report_with_cq)
         bad_mode["asbe"]["context_qualification"]["qualification_mode"] = "remote_delivery"
         with self.assertRaisesRegex(ScopeError, "qualification_mode"):
             to_json_bytes(bad_mode)
 
     def test_markdown_and_html_injection_neutralized(self) -> None:
-        # Direct _cell neutralization check for Markdown links, images, HTML, and autolinks
         for payload in (
             "![beacon](https://evil.example/p.png)",
             "[click](javascript:alert(1))",
@@ -238,8 +226,7 @@ class SecurityRemediation57Tests(unittest.TestCase):
             self.assertNotIn(")", escaped)
             self.assertNotIn("!", escaped)
 
-        # End-to-end synthetic repository with hostile committed file path
-        hostile_rel = "src/![beacon](https___evil.example_p.png)_<img_src=x>.js"
+        hostile_rel = "src/![beacon](https___evil.example_p.png).js"
         temporary, root, commit = make_repository({
             hostile_rel: "function nested(a) { return a ? (a > 1 ? 1 : 2) : 0; }\n",
         })
@@ -248,15 +235,24 @@ class SecurityRemediation57Tests(unittest.TestCase):
         report = analyze_inventory(inv).to_dict()
         md = render_markdown(report)
         self.assertNotIn("![beacon]", md)
-        self.assertNotIn("<img", md)
         self.assertIn("&#33;&#91;beacon&#93;&#40;", md)
-        self.assertIn("&lt;img&#95;src=x&gt;", md)
 
-    @unittest.skipUnless(hasattr(os, "geteuid"), "POSIX UID recovery required")
-    def test_concurrent_directory_replacement_and_fd_recovery(self) -> None:
+        # Verify HTML characters in report paths are also neutralized in Markdown output
+        html_report = copy.deepcopy(report)
+        html_path = "src/<img_src=x>.js"
+        html_report["inventory"]["entries"][0]["path"] = html_path
+        html_report["files"][0]["path"] = html_path
+        for finding in html_report["findings"]:
+            finding["path"] = html_path
+        html_md = render_markdown(html_report)
+        self.assertNotIn("<img", html_md)
+        self.assertIn("&lt;img&#95;src=x&gt;", html_md)
+
+    def test_concurrent_directory_replacement_recovery(self) -> None:
         ws_dir = Path(tempfile.mkdtemp(prefix="aihumanifier-race-ws-"))
-        self.addCleanup(lambda: os.system(f"rm -rf {os.fspath(ws_dir)!r}"))
-        os.chmod(ws_dir, 0o700)
+        self.addCleanup(shutil.rmtree, ws_dir, True)
+        if os.name == "posix":
+            os.chmod(ws_dir, 0o700)
 
         report_parent = ws_dir / "reports"
         report_parent.mkdir(mode=0o700)
@@ -277,7 +273,10 @@ class SecurityRemediation57Tests(unittest.TestCase):
         def racing_stat(path, *args, **kwargs):
             nonlocal swapped
             res = real_os_stat(path, *args, **kwargs)
-            if not swapped and path == orphan_name and "dir_fd" in kwargs:
+            is_orphan_check = (path == orphan_name and "dir_fd" in kwargs) or (
+                isinstance(path, Path) and path.name == orphan_name and path.parent == report_parent
+            )
+            if not swapped and is_orphan_check:
                 swapped = True
                 report_parent.rename(old_parent)
                 decoy_parent.rename(report_parent)
@@ -288,67 +287,66 @@ class SecurityRemediation57Tests(unittest.TestCase):
                 recover_run_orphans(ws_dir, report_parent=report_parent, run_id=run_id)
 
         self.assertTrue(swapped)
-        # Neither the original orphan (now in old_reports) nor the decoy file (now at reports/orphan_name) was deleted
         self.assertTrue((old_parent / orphan_name).exists())
         self.assertTrue((report_parent / orphan_name).exists())
 
-    @unittest.skipUnless(hasattr(os, "geteuid"), "POSIX UID recovery required")
-    def test_recovery_rejects_ancestry_symlinks_bad_modes_and_recovers_sigkill(self) -> None:
+    def test_recovery_rejects_ancestry_reparse_and_recovers_abrupt_exit(self) -> None:
         temporary, root, commit = make_repository({"src/a.js": "export const a = 1;\n"})
         self.addCleanup(temporary.cleanup)
         ws_dir = Path(tempfile.mkdtemp(prefix="aihumanifier-57-ws-"))
-        self.addCleanup(lambda: os.system(f"rm -rf {os.fspath(ws_dir)!r}"))
-        os.chmod(ws_dir, 0o700)
+        self.addCleanup(shutil.rmtree, ws_dir, True)
+        if os.name == "posix":
+            os.chmod(ws_dir, 0o700)
 
         outside = Path(tempfile.mkdtemp(prefix="aihumanifier-57-out-"))
-        self.addCleanup(lambda: os.system(f"rm -rf {os.fspath(outside)!r}"))
-        os.chmod(outside, 0o700)
+        self.addCleanup(shutil.rmtree, outside, True)
+        if os.name == "posix":
+            os.chmod(outside, 0o700)
 
         run_id = "abcdef0123456789"
 
-        # 1. Symlink in report_parent ancestry
+        # 1. Junction/symlink in report_parent ancestry
         sym_parent = ws_dir / "sym_reports"
-        sym_parent.symlink_to(outside)
+        make_dir_junction_or_symlink(sym_parent, outside)
+        self.addCleanup(remove_dir_junction_or_symlink, sym_parent)
         with self.assertRaisesRegex(ScopeError, "CLEANUP_INCOMPLETE"):
             recover_run_orphans(ws_dir, report_parent=sym_parent, run_id=run_id)
+        remove_dir_junction_or_symlink(sym_parent)
 
-        # 2. Group-writable orphan rejected
-        bad_mode_orphan = ws_dir / f".aihumanifier-{run_id}-group.tmp"
-        bad_mode_orphan.write_text("group", encoding="utf-8")
-        os.chmod(bad_mode_orphan, 0o640)
-        with self.assertRaisesRegex(ScopeError, "CLEANUP_INCOMPLETE"):
-            recover_run_orphans(ws_dir, report_parent=ws_dir, run_id=run_id)
-        self.assertTrue(bad_mode_orphan.exists())
-        bad_mode_orphan.unlink()
+        # 2. POSIX group-writable check when supported; hardlink check everywhere
+        if hasattr(os, "geteuid"):
+            bad_mode_orphan = ws_dir / f".aihumanifier-{run_id}-group.tmp"
+            bad_mode_orphan.write_text("group", encoding="utf-8")
+            os.chmod(bad_mode_orphan, 0o640)
+            with self.assertRaisesRegex(ScopeError, "CLEANUP_INCOMPLETE"):
+                recover_run_orphans(ws_dir, report_parent=ws_dir, run_id=run_id)
+            self.assertTrue(bad_mode_orphan.exists())
+            bad_mode_orphan.unlink()
 
-        # 3. Symlink scratch rejected
+        # 3. Junction/symlink scratch rejected
         sym_scratch = ws_dir / "sym_scratch"
-        sym_scratch.symlink_to(outside)
+        make_dir_junction_or_symlink(sym_scratch, outside)
+        self.addCleanup(remove_dir_junction_or_symlink, sym_scratch)
         with self.assertRaisesRegex(ScopeError, "CLEANUP_INCOMPLETE"):
             recover_run_orphans(ws_dir, report_parent=ws_dir, run_id=run_id, scratch_path=sym_scratch)
-        self.assertTrue(sym_scratch.is_symlink())
-        sym_scratch.unlink()
+        self.assertTrue(sym_scratch.exists() or sym_scratch.is_symlink())
+        remove_dir_junction_or_symlink(sym_scratch)
 
-        # 4. Forced SIGKILL during write_report_file + clean recovery
+        # 4. Abrupt child exit during write_report_file + clean recovery
         report_path = ws_dir / "report.json"
-        req = make_request(root, commit, report=report_path)
-        req_path = ws_dir / "request.json"
-        req_path.write_text(json.dumps(req), encoding="utf-8")
-        scope = validate_request(req, root, commit)
-        child_run_id = scope.scope_id[:16]
-
+        child_run_id = build_audit_scope(root, commit).scope_id[:16]
         child_code = (
-            "import os, signal; from pathlib import Path; "
+            "import os; from pathlib import Path; "
             "import aihumanifier.reporting as r; "
-            "r.os.link = lambda s, d: os.kill(os.getpid(), signal.SIGKILL); "
+            "r.os.link = lambda s, d: os._exit(137); "
             f"r.write_report_file(Path({repr(os.fspath(report_path))}), b'{{}}\\n', run_id={repr(child_run_id)})"
         )
         env = dict(os.environ)
         env["PYTHONPATH"] = os.fspath(REPO_ROOT / "src")
-        killed = subprocess.run([sys.executable, "-c", child_code], env=env, capture_output=True, check=False)
-        self.assertEqual(killed.returncode, -signal.SIGKILL)
+        killed = subprocess.run([sys.executable, "-B", "-c", child_code], env=env, capture_output=True, check=False)
+        self.assertEqual(killed.returncode, 137)
 
-        rec = _run_cli("recover", "--request", os.fspath(req_path), "--root", os.fspath(root), "--commit", commit)
+        rec = _run_cli("recover", "--dir", os.fspath(ws_dir), "--run-id", child_run_id)
         self.assertEqual(rec.returncode, 0, msg=rec.stderr)
         self.assertEqual(json.loads(rec.stdout)["status"], "CLEAN")
 

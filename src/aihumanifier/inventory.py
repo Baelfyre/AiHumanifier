@@ -5,17 +5,18 @@ from __future__ import annotations
 
 import hashlib
 import os
-import subprocess
-import selectors
+import shutil
 import signal
 import stat
+import subprocess
+import threading
 import time
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
 
+from .authorization import build_audit_scope
 from .contracts import InventoryEntry, InventoryResult, SourceUnit
-from .authorization import validate_request
 from .errors import InputError, ScopeError
 from .security import (
     AUDIT_TIMEOUT_SECONDS,
@@ -23,8 +24,8 @@ from .security import (
     check_deadline,
     check_memory_budget,
     has_secret_indicator,
+    is_reparse_or_symlink,
     safe_repo_path,
-    require_qualified_memory_boundary,
     validate_authorized_root,
     validate_commit_id,
     validate_repository_ownership,
@@ -45,7 +46,20 @@ _EXCLUDED_DIRS = {
     "third_party",
     "vendor",
 }
-_PASSTHROUGH_ENV_VARS = ("PATH", "SYSTEMROOT", "TEMP", "TMP", "HOME", "USERPROFILE", "LANG", "LC_ALL")
+_PASSTHROUGH_ENV_VARS = (
+    "PATH",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "USERPROFILE",
+    "LANG",
+    "LC_ALL",
+)
 
 
 def _sanitized_git_env() -> dict[str, str]:
@@ -60,46 +74,117 @@ def _sanitized_git_env() -> dict[str, str]:
     return env
 
 
+def _resolve_git_executable() -> str:
+    git_exe = shutil.which("git")
+    if not git_exe:
+        raise InputError("local Git executable was not found on PATH")
+    resolved = Path(git_exe)
+    if not resolved.is_absolute() or is_reparse_or_symlink(resolved):
+        raise InputError("local Git executable path is not valid")
+    return os.fspath(resolved)
+
+
 MAX_GIT_METADATA_BYTES = 4 * 1_048_576
 MAX_GIT_METADATA_ENTRIES = 50_000
 MAX_GIT_CONFIG_BYTES = 65_536
 
 
+def _terminate_child(child: subprocess.Popen[bytes]) -> None:
+    if child.poll() is not None:
+        return
+    if os.name != "nt" and hasattr(os, "killpg"):
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    else:
+        try:
+            child.kill()
+        except OSError:
+            pass
+    try:
+        child.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        try:
+            child.kill()
+        except OSError:
+            pass
+        child.wait()
+
+
 def _bounded_git(root: Path, argv: list[str], *, timeout: float, limit: int, deadline: float | None) -> bytes:
-    """Drain bounded stdout; do not collect untrusted stderr; reap the process on every exit."""
+    """Drain bounded stdout across Windows and POSIX; do not collect untrusted stderr; reap child on every exit."""
     end = time.monotonic() + timeout
     if deadline is not None:
         end = min(end, deadline)
     check_deadline(end)
     output = bytearray()
+    exceeded = False
+    popen_kwargs: dict[str, object] = {
+        "cwd": root,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
+        "env": _sanitized_git_env(),
+    }
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if creationflags:
+            popen_kwargs["creationflags"] = creationflags
+    else:
+        popen_kwargs["start_new_session"] = True
+
     try:
-        with subprocess.Popen(argv, cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, env=_sanitized_git_env(),
-                              start_new_session=True) as child:
-            try:
-                assert child.stdout is not None
-                with selectors.DefaultSelector() as selector:
-                    selector.register(child.stdout, selectors.EVENT_READ)
+        with subprocess.Popen(argv, **popen_kwargs) as child:  # type: ignore[arg-type]
+            assert child.stdout is not None
+
+            def _drain() -> None:
+                nonlocal exceeded
+                try:
                     while True:
-                        remaining = end - time.monotonic()
-                        if remaining <= 0 or not selector.select(remaining):
-                            raise ScopeError("Git operation exceeded its time budget")
-                        chunk = os.read(child.stdout.fileno(), min(65_536, limit + 1 - len(output)))
+                        to_read = min(65_536, limit + 1 - len(output))
+                        if to_read <= 0:
+                            exceeded = True
+                            break
+                        chunk = child.stdout.read(to_read)
                         if not chunk:
                             break
                         output.extend(chunk)
                         if len(output) > limit:
-                            raise ScopeError("Git operation exceeded its bounded output limit")
+                            exceeded = True
+                            break
+                except OSError:
+                    pass
+
+            reader = threading.Thread(target=_drain, daemon=True)
+            reader.start()
+            try:
+                while reader.is_alive():
+                    remaining = end - time.monotonic()
+                    if remaining <= 0:
+                        _terminate_child(child)
+                        raise ScopeError("Git operation exceeded its time budget")
+                    reader.join(timeout=min(remaining, 0.05))
+                    if exceeded:
+                        _terminate_child(child)
+                        raise ScopeError("Git operation exceeded its bounded output limit")
+                if exceeded:
+                    _terminate_child(child)
+                    raise ScopeError("Git operation exceeded its bounded output limit")
                 remaining = end - time.monotonic()
-                if remaining <= 0 or child.wait(timeout=remaining) != 0:
+                if remaining <= 0:
+                    _terminate_child(child)
+                    raise ScopeError("Git operation exceeded its time budget")
+                rc = child.wait(timeout=remaining)
+                if rc != 0:
                     raise InputError("local Git operation failed or exceeded its time budget")
             finally:
-                if child.poll() is None:
-                    try:
-                        os.killpg(child.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    child.wait()
+                try:
+                    child.stdout.close()
+                except OSError:
+                    pass
+                _terminate_child(child)
+                reader.join(timeout=0.5)
     except subprocess.TimeoutExpired as exc:
         raise ScopeError("Git operation exceeded its time budget") from exc
     except OSError as exc:
@@ -110,18 +195,97 @@ def _bounded_git(root: Path, argv: list[str], *, timeout: float, limit: int, dea
 
 def _git(root: Path, *args: str, timeout: float = 10.0, deadline: float | None = None) -> bytes:
     limit = MAX_FILE_BYTES if args[:2] == ("cat-file", "blob") else MAX_GIT_METADATA_BYTES
-    return _bounded_git(root, ["/usr/bin/git", "--no-replace-objects", "--literal-pathspecs",
-                         "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
-                         "--git-dir=" + os.fspath(root / ".git"),
-                         "--work-tree=" + os.fspath(root), *args],
-                         timeout=timeout, limit=limit, deadline=deadline)
+    git_exe = _resolve_git_executable()
+    return _bounded_git(
+        root,
+        [
+            git_exe,
+            "--no-replace-objects",
+            "--literal-pathspecs",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.quotePath=false",
+            "--git-dir=" + os.fspath(root / ".git"),
+            "--work-tree=" + os.fspath(root),
+            *args,
+        ],
+        timeout=timeout,
+        limit=limit,
+        deadline=deadline,
+    )
+
+
+_SINGLETON_CONFIG_VALUES = {
+    "core.repositoryformatversion": {"0", "1"},
+    "core.filemode": {"true", "false"},
+    "core.bare": {"false"},
+    "core.logallrefupdates": {"true", "false"},
+    "core.autocrlf": {"true", "false", "input"},
+    "core.ignorecase": {"true", "false"},
+    "core.symlinks": {"true", "false"},
+    "core.fscache": {"true", "false"},
+    "core.longpaths": {"true", "false"},
+    "core.protectntfs": {"true", "false"},
+    "core.precomposeunicode": {"true", "false"},
+    "extensions.objectformat": {"sha1", "sha256"},
+}
+_SAFE_USER_CONFIG_KEYS = frozenset({"user.name", "user.email", "init.defaultbranch"})
+_FORBIDDEN_CONFIG_EXACT = frozenset(
+    {
+        "core.hookspath",
+        "core.fsmonitor",
+        "core.sshcommand",
+        "core.askpass",
+        "core.pager",
+        "core.editor",
+        "core.attributesfile",
+        "core.excludesfile",
+    }
+)
+_FORBIDDEN_CONFIG_PREFIXES = (
+    "include.",
+    "includeif.",
+    "credential.",
+    "filter.",
+    "alias.",
+    "protocol.",
+    "uploadpack.",
+)
+
+
+def _validate_git_config_entry(name: str, item: str, seen_singletons: set[str]) -> None:
+    if name in _FORBIDDEN_CONFIG_EXACT or name.startswith(_FORBIDDEN_CONFIG_PREFIXES):
+        raise ScopeError("unsupported local Git configuration")
+    if name.startswith(("diff.", "merge.")) and name.endswith((".command", ".textconv", ".driver")):
+        raise ScopeError("unsupported local Git configuration")
+    if name.startswith("remote.") and name.endswith((".uploadpack", ".receivepack", ".proxyauthmethod")):
+        raise ScopeError("unsupported local Git configuration")
+    if name in _SINGLETON_CONFIG_VALUES:
+        if name in seen_singletons or item.lower() not in _SINGLETON_CONFIG_VALUES[name]:
+            raise ScopeError("unsupported local Git configuration")
+        seen_singletons.add(name)
+        return
+    if name in _SAFE_USER_CONFIG_KEYS:
+        seen_singletons.add(name)
+        return
+    if name.startswith(("remote.", "branch.")):
+        return
+    raise ScopeError("unsupported local Git configuration")
 
 
 def _validate_git_metadata(root: Path, deadline: float) -> None:
-    """Synthetic initial mode: reject linked or unsupported metadata before opening Git."""
+    """Reject linked, redirected, partial, or dangerous Git metadata/config before opening objects."""
     git_dir = root / ".git"
-    device = git_dir.stat().st_dev
-    uid = os.geteuid()
+    if is_reparse_or_symlink(git_dir):
+        raise ScopeError("redirected, partial or unsupported Git metadata")
+    device = git_dir.lstat().st_dev
+    check_uid = hasattr(os, "geteuid")
+    uid = os.geteuid() if check_uid else None
     pending = [git_dir]
     count = 0
     while pending:
@@ -132,29 +296,49 @@ def _validate_git_metadata(root: Path, deadline: float) -> None:
                 count += 1
                 if count > MAX_GIT_METADATA_ENTRIES:
                     raise ScopeError("Git metadata entry limit exceeded")
-                info = entry.stat(follow_symlinks=False)
                 path = Path(entry.path)
+                if is_reparse_or_symlink(path):
+                    raise ScopeError("redirected, partial or unsupported Git metadata")
+                info = path.lstat()
                 rel = path.relative_to(git_dir).as_posix()
-                if info.st_uid != uid or info.st_dev != device or info.st_mode & 0o022:
+                if info.st_dev != device:
                     raise ScopeError("Git metadata ownership or mode is outside the qualified profile")
-                if rel in {"commondir", "gitdir", "config.worktree", "worktrees", "modules", "shallow",
-                           "objects/info/alternates", "objects/info/http-alternates", "info/grafts", "refs/replace"} or rel.endswith(".promisor"):
+                if check_uid and (info.st_uid != uid or info.st_mode & 0o022):
+                    raise ScopeError("Git metadata ownership or mode is outside the qualified profile")
+                if (
+                    rel
+                    in {
+                        "commondir",
+                        "gitdir",
+                        "config.worktree",
+                        "worktrees",
+                        "modules",
+                        "shallow",
+                        "objects/info/alternates",
+                        "objects/info/http-alternates",
+                        "info/grafts",
+                        "refs/replace",
+                    }
+                    or rel.endswith(".promisor")
+                ):
                     raise ScopeError("redirected, partial or unsupported Git metadata")
                 if stat.S_ISDIR(info.st_mode):
                     pending.append(path)
                 elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise ScopeError("linked or non-regular Git metadata")
     config = git_dir / "config"
-    if not config.is_file() or config.stat().st_size > MAX_GIT_CONFIG_BYTES:
+    if is_reparse_or_symlink(config) or not config.is_file() or config.stat().st_size > MAX_GIT_CONFIG_BYTES:
         raise ScopeError("Git config missing or oversized")
+    git_exe = _resolve_git_executable()
     # Parse only this explicit config, never process include directives or repository defaults.
-    values = _bounded_git(root, ["/usr/bin/git", "config", "--no-includes", "--file", str(config),
-                                 "--null", "--list"], timeout=10.0, limit=MAX_GIT_CONFIG_BYTES, deadline=deadline)
-    allowed = {"core.repositoryformatversion": {"0","1"}, "core.filemode": {"true","false"},
-               "core.bare": {"false"}, "core.logallrefupdates": {"true","false"},
-               "core.autocrlf": {"false"}, "extensions.objectformat": {"sha1","sha256"},
-               "user.name": None, "user.email": None}
-    seen = set()
+    values = _bounded_git(
+        root,
+        [git_exe, "config", "--no-includes", "--file", str(config), "--null", "--list"],
+        timeout=10.0,
+        limit=MAX_GIT_CONFIG_BYTES,
+        deadline=deadline,
+    )
+    seen_singletons: set[str] = set()
     for record in values.split(b"\0"):
         if not record:
             continue
@@ -164,9 +348,26 @@ def _validate_git_metadata(root: Path, deadline: float) -> None:
             item = value.decode("utf-8")
         except UnicodeError as exc:
             raise ScopeError("invalid Git config") from exc
-        if not sep or name not in allowed or name in seen or (allowed[name] is not None and item.lower() not in allowed[name]):
+        if not sep:
             raise ScopeError("unsupported local Git configuration")
-        seen.add(name)
+        _validate_git_config_entry(name, item, seen_singletons)
+
+
+def resolve_head_commit(
+    repository: str | os.PathLike[str],
+    *,
+    allowed_roots: Iterable[str | os.PathLike[str]] | None = None,
+    require_allowlist: bool = False,
+    deadline: float | None = None,
+) -> str:
+    """Resolve and validate the exact full HEAD commit ID after root/ownership/.git checks."""
+    local_deadline = time.monotonic() + AUDIT_TIMEOUT_SECONDS if deadline is None else deadline
+    check_deadline(local_deadline)
+    root = validate_authorized_root(repository, allowed_roots=allowed_roots, require_allowlist=require_allowlist)
+    validate_repository_ownership(root)
+    _validate_git_metadata(root, local_deadline)
+    resolved = os.fsdecode(_git(root, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}", deadline=local_deadline)).strip()
+    return validate_commit_id(resolved)
 
 
 
@@ -195,9 +396,10 @@ def inventory_git(
     *,
     mode: str = "full",
     sample_count: int = 100,
+    include_paths: Iterable[str] | None = None,
+    exclude_paths: Iterable[str] | None = None,
     allowed_roots: Iterable[str | os.PathLike[str]] | None = None,
-    require_allowlist: bool = True,
-    authorization: dict | None = None,
+    require_allowlist: bool = False,
     deadline: float | None = None,
     verify_ownership: bool = True,
     timeout_seconds: float = AUDIT_TIMEOUT_SECONDS,
@@ -211,26 +413,26 @@ def inventory_git(
         raise InputError(f"sample_count must be between 1 and {MAX_SAMPLE_FILES}")
     if timeout_seconds <= 0:
         raise ScopeError("audit timeout must be positive")
+    if not verify_ownership:
+        raise ScopeError("ownership and metadata checks cannot be disabled")
 
     local_deadline = time.monotonic() + min(timeout_seconds, AUDIT_TIMEOUT_SECONDS)
     deadline = local_deadline if deadline is None else min(deadline, local_deadline)
     check_deadline(deadline)
     check_memory_budget(memory_limit_bytes)
-    scope = validate_request(authorization, repository, commit)
-    if not require_allowlist or not verify_ownership:
-        raise ScopeError("authorization and ownership checks cannot be disabled")
-    require_qualified_memory_boundary()
-    raw_roots = list(allowed_roots or ()) + [p for p in os.environ.get("AIHUMANIFIER_ALLOWED_ROOTS", "").split(os.pathsep) if p]
-    if not raw_roots or any(Path(p) != scope.repository for p in raw_roots):
-        raise ScopeError("the exact authorized repository must be the only allowed root")
 
     root = validate_authorized_root(
         repository,
         allowed_roots=allowed_roots,
         require_allowlist=require_allowlist,
     )
-    if verify_ownership:
-        validate_repository_ownership(root)
+    scope = build_audit_scope(
+        root,
+        commit,
+        include_paths=include_paths,
+        exclude_paths=exclude_paths,
+    )
+    validate_repository_ownership(root)
     _validate_git_metadata(root, deadline)
 
     top_level = Path(os.fsdecode(_git(root, "rev-parse", "--show-toplevel", deadline=deadline)).strip()).resolve(
