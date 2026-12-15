@@ -11,7 +11,7 @@
 - **Evidence-backed diagnostics**: Reports file hashes, byte/token counts, exclusions, parser capability, and quality findings (`JS-COMPLEXITY-001`, `JS-REDUNDANCY-001` via optional pinned Tree-sitter AST; `JS-NESTING-001`, `JS-FILE-SIZE-001` via deterministic stdlib `lexical_structural` scanning).
 - **Opt-in ASBE segmentation (`--asbe`)**: Partitions valid UTF-8 source with 100% coverage verification, hashed symbols, bounded dependency context (3 hops, 32 nodes, 128 edges, 65,536 bytes), deterministic segmentation (4,096 target tokens), and explicit distinction between `estimated` and `exact` token counts.
 - **Human-reviewed refinement & utilities**: `refine` produces non-mutating, detector-independent proposals; `critique` and `report` render sanitized Markdown; `compare` computes raw-label agreement; `validate` summarizes externally collected test manifests; `recover` outputs explicit non-destructive manual cleanup guidance (`MANUAL_CLEANUP_REQUIRED`) without automatically deleting, renaming, or enumerating files.
-- **Sanitized reports**: Enforces closed schemas, strict UTF-8 JSON validation (depth, node count, duplicate keys, lone surrogates, finite numbers, integer digit bounds), active Markdown/HTML escaping, secret-indicator blocking, and explicit `--output` writes outside the repository (`O_CREAT | O_EXCL` for new files, `os.replace` with `--overwrite`, retaining failure residue for manual cleanup rather than auto-unlinking).
+- **Sanitized stdout-only reports**: Enforces closed schemas, strict UTF-8 JSON validation (depth, node count, duplicate keys, lone surrogates, finite numbers, integer digit bounds), active Markdown/HTML escaping, and secret-indicator blocking. All reporting commands write sanitized UTF-8 JSON or Markdown to stdout only on Windows and POSIX; `write_report_file` and direct report file creation have been removed, and legacy `--output` / `--overwrite` flags fail closed with exit code `2` before any filesystem resolution or mutation. Users who want to save output must explicitly redirect stdout in their own shell or save via their IDE/editor workflow (AiHumanifier never creates report files or manages automatic redirection). Application report writes are none, distinct from incidental OS or Python interpreter cache files (`__pycache__` unless run with `-B` / `PYTHONDONTWRITEBYTECODE=1`).
 
 ## Installation and skill setup
 
@@ -38,7 +38,7 @@ aihumanifier validate validation-manifest.json --commit 0123456789abcdef01234567
 aihumanifier recover --dir /path/to/report-dir --run-id 0123456789abcdef
 ```
 
-Without `--output`, analysis commands write sanitized JSON or Markdown directly to stdout with zero filesystem writes. Passing `--output PATH` writes atomically outside the analyzed repository and requires `--overwrite` to replace an existing file.
+All reporting commands emit bounded, sanitized UTF-8 JSON or Markdown to stdout only with zero application report file writes and no automatic orphan/scratch cleanup (`recover` prints manual cleanup guidance only). Passing legacy `--output` or `--overwrite` fails closed with exit code `2` and an explicit stdout-only error.
 
 ## Limits & security boundaries
 

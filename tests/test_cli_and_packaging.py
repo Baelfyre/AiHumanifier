@@ -45,6 +45,8 @@ class CliAndPackagingTests(unittest.TestCase):
         ):
             proc = _run_cli(*help_args)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertNotIn("--output", proc.stdout)
+            self.assertNotIn("--overwrite", proc.stdout)
 
         temporary, root, commit = make_repository(
             {"src/sample.js": "function samplePrivateMarker(x) { return x ? x : 0; }\n"}
@@ -60,62 +62,49 @@ class CliAndPackagingTests(unittest.TestCase):
             self.assertNotEqual(bad_ref_proc.returncode, 0)
             self.assertEqual(bad_ref_proc.stdout, "")
 
-        # Reject output inside analyzed repository
-        inside_proc = _run_cli(
-            "audit",
-            "--root",
-            os.fspath(root),
-            "--commit",
-            commit,
-            "--output",
-            os.fspath(root / "report.json"),
-        )
-        self.assertNotEqual(inside_proc.returncode, 0)
+        # Reject legacy --output / --overwrite fail-closed before filesystem writes
+        legacy_out = Path(out_dir.name) / "legacy-report.json"
+        for legacy_flags in (
+            ("--output", os.fspath(root / "report.json")),
+            ("--output", os.fspath(legacy_out)),
+            ("--overwrite",),
+        ):
+            legacy_proc = _run_cli(
+                "audit",
+                "--root",
+                os.fspath(root),
+                "--commit",
+                commit,
+                *legacy_flags,
+            )
+            self.assertEqual(legacy_proc.returncode, 2)
+            self.assertEqual(legacy_proc.stdout, "")
+            self.assertIn("stdout only", legacy_proc.stderr.lower())
+        self.assertFalse(legacy_out.exists())
 
-        # Default stdout mode omits filesystem writes and resolves HEAD when --commit omitted
+        # Stdout-only audit mode omits filesystem writes and resolves HEAD when --commit omitted
         stdout_proc = _run_cli("audit", "--root", os.fspath(root), "--asbe")
         self.assertEqual(stdout_proc.returncode, 0, msg=stdout_proc.stderr)
         stdout_payload = json.loads(stdout_proc.stdout)
         self.assertEqual(stdout_payload["source"]["commit"], commit)
+        self.assertTrue(stdout_payload["asbe"]["enabled"])
+        self.assertTrue(stdout_payload["asbe"]["coverage_verified_all"])
+        self.assertEqual(stdout_payload["asbe"]["token_count_summary"]["count_kind"], "estimated")
         self.assertNotIn("samplePrivateMarker", stdout_proc.stdout)
 
-        # Audit + ASBE written outside repository
+        # Render markdown from user-saved report input on stdout
         out_json = Path(out_dir.name) / "audit-asbe.json"
-        audit_proc = _run_cli(
-            "audit",
-            "--root",
-            os.fspath(root),
-            "--commit",
-            commit,
-            "--allowed-root",
-            os.fspath(root),
-            "--asbe",
-            "--output",
-            os.fspath(out_json),
-        )
-        self.assertEqual(audit_proc.returncode, 0, msg=audit_proc.stderr)
-        receipt = json.loads(audit_proc.stdout)
-        self.assertEqual(receipt["status"], "ok")
-        self.assertEqual(receipt["source_commit"], commit)
-        payload = json.loads(out_json.read_text(encoding="utf-8"))
-        self.assertEqual(payload["source"]["commit"], commit)
-        self.assertTrue(payload["asbe"]["enabled"])
-        self.assertTrue(payload["asbe"]["coverage_verified_all"])
-        self.assertEqual(payload["asbe"]["token_count_summary"]["count_kind"], "estimated")
-        self.assertNotIn("samplePrivateMarker", out_json.read_text(encoding="utf-8"))
-
-        # Render markdown from saved report
+        out_json.write_text(stdout_proc.stdout, encoding="utf-8")
         report_proc = _run_cli("report", os.fspath(out_json), "--format", "markdown")
         self.assertEqual(report_proc.returncode, 0, msg=report_proc.stderr)
         self.assertIn("## ASBE summary", report_proc.stdout)
 
-        # Critique command produces Markdown directly without writes
+        # Critique command produces Markdown directly to stdout without writes
         critique_proc = _run_cli("critique", "--root", os.fspath(root))
         self.assertEqual(critique_proc.returncode, 0, msg=critique_proc.stderr)
         self.assertIn("# AiHumanifier analysis report", critique_proc.stdout)
 
-        # Refine command produces detector-independent proposals and leaves repo untouched
-        refine_out = Path(out_dir.name) / "refine.json"
+        # Refine command produces detector-independent proposals to stdout and leaves repo untouched
         refine_proc = _run_cli(
             "refine",
             "--root",
@@ -124,15 +113,13 @@ class CliAndPackagingTests(unittest.TestCase):
             commit,
             "--allowed-root",
             os.fspath(root),
-            "--output",
-            os.fspath(refine_out),
         )
         self.assertEqual(refine_proc.returncode, 0, msg=refine_proc.stderr)
-        plan = json.loads(refine_out.read_text(encoding="utf-8"))
-        self.assertNotIn("detector_feedback_used", refine_proc.stdout)
+        plan = json.loads(refine_proc.stdout)
         self.assertFalse(plan["detector_feedback_used"])
         self.assertFalse(plan["automatic_source_mutation"])
         self.assertEqual(before, git_status(root))
+        self.assertEqual([p.name for p in Path(out_dir.name).iterdir()], ["audit-asbe.json"])
 
     def test_plugin_packaging_license_and_notices_without_mcp(self) -> None:
         plugin_path = REPO_ROOT / ".codex-plugin" / "plugin.json"

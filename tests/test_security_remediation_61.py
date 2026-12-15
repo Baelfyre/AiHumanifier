@@ -94,20 +94,17 @@ class SecurityRemediation61Tests(unittest.TestCase):
                     load_json_file(in_path)
 
                 for fmt in ("json", "markdown"):
-                    out_path = Path(tmp) / f"out.{fmt}"
                     proc = _run_cli(
                         "report",
                         os.fspath(in_path),
                         "--format",
                         fmt,
-                        "--output",
-                        os.fspath(out_path),
                     )
                     self.assertNotEqual(proc.returncode, 0)
                     self.assertEqual(proc.stdout, "")
                     self.assertNotIn("Traceback", proc.stderr)
                     self.assertNotIn("UnicodeEncodeError", proc.stderr)
-                    self.assertFalse(out_path.exists())
+                    self.assertEqual([p.name for p in Path(tmp).iterdir()], ["surrogate.json"])
 
     def test_preserves_valid_surrogate_pairs_and_multilingual_unicode(self) -> None:
         parsed = parse_strict_json_object('{"emoji": "\\uD83D\\uDE00", "clef": "\\uD834\\uDD1E", "jp": "日本語"}')

@@ -316,20 +316,10 @@ class SecurityRemediation57Tests(unittest.TestCase):
         self.assertTrue(sym_scratch.exists() or sym_scratch.is_symlink())
         remove_dir_junction_or_symlink(sym_scratch)
 
-        # 3. Abrupt child exit during write_report_file overwrite + non-destructive recover guidance
-        report_path = ws_dir / "report.json"
-        report_path.write_text("{}\n", encoding="utf-8")
+        # 3. Non-destructive recover guidance leaves pre-existing residue intact
         child_run_id = build_audit_scope(root, commit).scope_id[:16]
-        child_code = (
-            "import os; from pathlib import Path; "
-            "import aihumanifier.reporting as r; "
-            "r.os.replace = lambda s, d: os._exit(137); "
-            f"r.write_report_file(Path({repr(os.fspath(report_path))}), b'{{}}\\n', overwrite=True, run_id={repr(child_run_id)})"
-        )
-        env = dict(os.environ)
-        env["PYTHONPATH"] = os.fspath(REPO_ROOT / "src")
-        killed = subprocess.run([sys.executable, "-B", "-c", child_code], env=env, capture_output=True, check=False)
-        self.assertEqual(killed.returncode, 137)
+        orphan_file = ws_dir / f".aihumanifier-{child_run_id}-orphan.tmp"
+        orphan_file.write_text("{}\n", encoding="utf-8")
 
         rec = _run_cli("recover", "--dir", os.fspath(ws_dir), "--run-id", child_run_id)
         self.assertEqual(rec.returncode, 0, msg=rec.stderr)

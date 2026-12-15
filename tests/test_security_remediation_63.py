@@ -108,20 +108,17 @@ class SecurityRemediation63Tests(unittest.TestCase):
                 with self.assertRaises(InputError):
                     load_json_file(in_path)
                 for fmt in ("json", "markdown"):
-                    out_path = Path(tmp) / f"out_{depth}.{fmt}"
                     proc = _run_cli(
                         "report",
                         os.fspath(in_path),
                         "--format",
                         fmt,
-                        "--output",
-                        os.fspath(out_path),
                     )
                     self.assertNotEqual(proc.returncode, 0)
                     self.assertEqual(proc.stdout, "")
                     self.assertNotIn("Traceback", proc.stderr)
                     self.assertNotIn("RecursionError", proc.stderr)
-                    self.assertFalse(out_path.exists())
+                    self.assertEqual([p.name for p in Path(tmp).iterdir()], [f"deep_{depth}.json"])
 
     def test_wide_objects_and_arrays_enforce_node_budget(self) -> None:
         wide_obj_raw = "{" + ", ".join(f'"k{i}": {i}' for i in range(100)) + "}"

@@ -84,20 +84,17 @@ class SecurityRemediation65Tests(unittest.TestCase):
                         load_json_file(in_path)
 
                     for fmt in ("json", "markdown"):
-                        out_path = Path(tmp) / f"out_{digits}.{fmt}"
                         proc = _run_cli(
                             "report",
                             os.fspath(in_path),
                             "--format",
                             fmt,
-                            "--output",
-                            os.fspath(out_path),
                         )
                         self.assertEqual(proc.returncode, 2)
                         self.assertEqual(proc.stdout, "")
                         self.assertNotIn("Traceback", proc.stderr)
                         self.assertNotIn("ValueError", proc.stderr)
-                        self.assertFalse(out_path.exists())
+                        self.assertEqual([p.name for p in Path(tmp).iterdir()], [f"int_{digits}.json"])
 
     def test_strict_parser_explicit_errors_preserved(self) -> None:
         max_digits = sys.get_int_max_str_digits()

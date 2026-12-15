@@ -51,7 +51,6 @@ class ContextQualificationTests(unittest.TestCase):
             {"src/a.js": "function helper(x) { return x + 1; }\nfunction target(x) { return helper(x); }\n"}
         )
         self.addCleanup(temp.cleanup)
-        out_json = root.parent / "run" / "asbe-report.json"
         env = dict(os.environ)
         env["PYTHONPATH"] = os.fspath(REPO_ROOT / "src")
         result = subprocess.run(
@@ -68,8 +67,6 @@ class ContextQualificationTests(unittest.TestCase):
                 "--allowed-root",
                 os.fspath(root),
                 "--asbe",
-                "--output",
-                os.fspath(out_json),
             ],
             env=env,
             capture_output=True,
@@ -77,7 +74,7 @@ class ContextQualificationTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        output = out_json.read_text(encoding="utf-8")
+        output = result.stdout
         self.assertNotIn("function target", output)
         self.assertNotIn("return helper", output)
         parsed = json.loads(output)

@@ -17,7 +17,7 @@ from aihumanifier.analyzer import analyze_inventory, refinement_plan
 from aihumanifier.authorization import build_audit_scope
 from aihumanifier.comparison import compare_prediction_reports
 from aihumanifier.errors import ScopeError
-from aihumanifier.reporting import render_markdown, sanitize_report_data, to_json_bytes, write_report_file
+from aihumanifier.reporting import render_markdown, sanitize_report_data, to_json_bytes
 from aihumanifier.security import recover_run_orphans
 from aihumanifier.validation import summarize_validation_manifest
 from tests.helpers import (
@@ -158,17 +158,8 @@ class SecurityRemediation52Tests(unittest.TestCase):
         other_run_orphan = ws_dir / ".aihumanifier-0123456789abcdef-other.tmp"
         other_run_orphan.write_text("other run", encoding="utf-8")
 
-        # Simulate abrupt termination during atomic overwrite replacement
-        child_code = (
-            "import os; from pathlib import Path; "
-            "import aihumanifier.reporting as r; "
-            "r.os.replace = lambda s, d: os._exit(137); "
-            f"r.write_report_file(Path({repr(os.fspath(report_path))}), b'{{}}\\n', overwrite=True, run_id={repr(run_id)})"
-        )
-        env = dict(os.environ)
-        env["PYTHONPATH"] = os.fspath(REPO_ROOT / "src")
-        killed = subprocess.run([sys.executable, "-B", "-c", child_code], env=env, capture_output=True, check=False)
-        self.assertEqual(killed.returncode, 137)
+        leftover = ws_dir / f".aihumanifier-{run_id}-abandoned.tmp"
+        leftover.write_text("abandoned", encoding="utf-8")
 
         orphans_before = [p for p in ws_dir.iterdir() if p.name.startswith(f".aihumanifier-{run_id}-")]
         self.assertEqual(len(orphans_before), 1)
@@ -193,16 +184,16 @@ class SecurityRemediation52Tests(unittest.TestCase):
         self.assertTrue(other_run_orphan.exists())
         self.assertTrue(scratch_dir.exists())
 
-        retry_out = ws_dir / "retry-report.json"
         retry = _run_cli(
             "audit",
             "--root", os.fspath(root),
             "--commit", commit,
             "--allowed-root", os.fspath(root),
-            "--output", os.fspath(retry_out),
         )
         self.assertEqual(retry.returncode, 0, msg=retry.stderr)
-        self.assertTrue(retry_out.is_file())
+        retry_payload = json.loads(retry.stdout)
+        self.assertEqual(retry_payload["source"]["commit"], commit)
+        self.assertFalse((ws_dir / "retry-report.json").exists())
 
     def test_manual_recovery_rejects_reparse_and_preserves_hardlinks_and_nonempty_scratch(self) -> None:
         ws_dir = Path(tempfile.mkdtemp(prefix="aihumanifier-unsafe-recover-"))

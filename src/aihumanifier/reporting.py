@@ -1,5 +1,5 @@
 # @codebase_provenance_JEO
-"""Safe JSON/Markdown rendering without source text or implicit overwrite."""
+"""Safe stdout-only JSON/Markdown rendering without source text."""
 
 from __future__ import annotations
 
@@ -8,14 +8,12 @@ import json
 import math
 import os
 import re
-import tempfile
 from pathlib import Path
 from typing import Any
 
 from .contracts import AnalysisReport
 from .errors import InputError, ScopeError
 from .security import (
-    _any_reparse_component,
     has_secret_indicator,
     is_reparse_or_symlink,
     safe_repo_path,
@@ -43,7 +41,6 @@ _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _KEY_CANONICAL_RE = re.compile(r"[^a-z0-9]+")
 _HEX_COMMIT_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 _HEX_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_RUN_ID_RE = re.compile(r"^[0-9a-f]{16,64}$")
 _SOURCE_BEARING_PATTERNS = (
     re.compile(r"```"),
     re.compile(r"\bfunction\s*\*?\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\([^)]*\)\s*\{"),
@@ -993,62 +990,6 @@ def render_markdown(report: AnalysisReport | dict[str, Any]) -> str:
     if len(rendered.encode("utf-8")) > MAX_REPORT_BYTES:
         raise ScopeError(f"report exceeds the {MAX_REPORT_BYTES}-byte output limit")
     return rendered
-
-
-def write_report_file(
-    path: str | os.PathLike[str],
-    content: bytes,
-    *,
-    overwrite: bool = False,
-    run_id: str | None = None,
-) -> Path:
-    """Atomically create a report; replacement requires an explicit flag and retains failure residue."""
-    if run_id is not None and (not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id)):
-        raise InputError("run_id must be a lowercase 16-64 character hex identifier")
-    raw_destination = Path(path).expanduser()
-    if is_reparse_or_symlink(raw_destination) or _any_reparse_component(Path(os.path.abspath(os.fspath(raw_destination.parent)))):
-        raise InputError("report destination cannot be a symbolic link or reparse point")
-    destination = raw_destination.resolve(strict=False)
-    if any(part.lower() == ".git" for part in destination.parts):
-        raise ScopeError("reports cannot be written inside .git metadata")
-    if destination.exists() and not overwrite:
-        raise InputError("report destination exists; pass --overwrite to replace it")
-    parent = destination.parent
-    if not parent.is_dir():
-        raise InputError("report parent directory does not exist")
-    if len(content) > MAX_REPORT_BYTES:
-        raise ScopeError(f"report exceeds the {MAX_REPORT_BYTES}-byte output limit")
-
-    if not overwrite:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            handle = os.open(os.fspath(destination), flags, 0o600)
-            with os.fdopen(handle, "wb") as stream:
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
-        except FileExistsError as exc:
-            raise InputError("report destination exists; pass --overwrite to replace it") from exc
-        except OSError as exc:
-            raise InputError(
-                "report could not be written atomically; inspect and remove any leftover file manually"
-            ) from exc
-        return destination
-
-    prefix = f".aihumanifier-{run_id}-" if run_id is not None else ".aihumanifier-"
-    handle, temporary_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=parent)
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, destination)
-    except OSError as exc:
-        raise InputError(
-            "report could not be written atomically; inspect and remove any leftover temporary file manually"
-        ) from exc
-    return destination
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

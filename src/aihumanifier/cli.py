@@ -18,7 +18,7 @@ from .contracts import AnalysisReport
 from .detectors import detector_status
 from .errors import AiHumanifierError, InputError
 from .inventory import inventory_git, resolve_head_commit
-from .reporting import load_json_file, render_markdown, to_json_bytes, validate_report_document, write_report_file
+from .reporting import load_json_file, render_markdown, to_json_bytes, validate_report_document
 from .security import (
     AUDIT_TIMEOUT_SECONDS,
     _any_reparse_component,
@@ -41,7 +41,7 @@ def _resolve_target_commit(args: argparse.Namespace, deadline: float) -> str:
     )
 
 
-def _analysis_report(args: argparse.Namespace, commit_id: str, deadline: float) -> tuple[AnalysisReport, str]:
+def _analysis_report(args: argparse.Namespace, commit_id: str, deadline: float) -> AnalysisReport:
     inventory = inventory_git(
         args.root,
         commit_id,
@@ -53,7 +53,7 @@ def _analysis_report(args: argparse.Namespace, commit_id: str, deadline: float) 
         require_allowlist=False,
         deadline=deadline,
     )
-    scope = build_audit_scope(
+    build_audit_scope(
         args.root,
         inventory.source_commit,
         include_paths=args.include,
@@ -61,63 +61,28 @@ def _analysis_report(args: argparse.Namespace, commit_id: str, deadline: float) 
     )
     report = analyze_inventory(inventory, include_asbe=args.asbe, deadline=deadline)
     check_deadline(deadline)
-    return (
-        AnalysisReport(
-            schema_version=report.schema_version,
-            tool_version=report.tool_version,
-            source_commit=report.source_commit,
-            source_tree=report.source_tree,
-            repository_name=report.repository_name,
-            inventory=report.inventory,
-            parser_capability=report.parser_capability,
-            files=report.files,
-            findings=report.findings,
-            limitations=report.limitations,
-            detectors=tuple(detector_status()),
-            asbe=report.asbe,
-        ),
-        scope.scope_id[:16],
+    return AnalysisReport(
+        schema_version=report.schema_version,
+        tool_version=report.tool_version,
+        source_commit=report.source_commit,
+        source_tree=report.source_tree,
+        repository_name=report.repository_name,
+        inventory=report.inventory,
+        parser_capability=report.parser_capability,
+        files=report.files,
+        findings=report.findings,
+        limitations=report.limitations,
+        detectors=tuple(detector_status()),
+        asbe=report.asbe,
     )
 
 
 def _output(
     value: Any,
-    args: argparse.Namespace,
-    repository: str | None = None,
     *,
     deadline: float | None = None,
-    run_id: str | None = None,
-    source_commit: str | None = None,
-    findings_count: int | None = None,
 ) -> None:
-    if args.output:
-        raw_dest = Path(args.output).expanduser()
-        if is_reparse_or_symlink(raw_dest) or is_reparse_or_symlink(raw_dest.parent):
-            raise InputError("report destination cannot be a symbolic link or reparse point")
-        destination = raw_dest.resolve(strict=False)
-        if repository is not None:
-            root = Path(repository).expanduser().resolve(strict=True)
-            if destination == root or root in destination.parents:
-                raise InputError("reports must be written outside the analyzed repository")
-        if isinstance(value, bytes):
-            content = value
-        elif isinstance(value, str):
-            content = (value if value.endswith("\n") else value + "\n").encode("utf-8")
-        else:
-            content = to_json_bytes(value)
-        check_deadline(deadline)
-        written = write_report_file(destination, content, overwrite=args.overwrite, run_id=run_id)
-        receipt: dict[str, Any] = {
-            "status": "ok",
-            "output_path": os.fspath(written),
-        }
-        if source_commit is not None:
-            receipt["source_commit"] = source_commit
-        if findings_count is not None:
-            receipt["findings_count"] = findings_count
-        sys.stdout.buffer.write((json.dumps(receipt, sort_keys=True) + "\n").encode("utf-8"))
-        sys.stdout.buffer.flush()
-        return
+    check_deadline(deadline)
     if isinstance(value, bytes):
         sys.stdout.buffer.write(value)
     elif isinstance(value, str):
@@ -126,6 +91,11 @@ def _output(
     else:
         sys.stdout.buffer.write(to_json_bytes(value))
     sys.stdout.buffer.flush()
+
+
+def _add_hidden_legacy_output_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--output", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--overwrite", action="store_true", default=False, help=argparse.SUPPRESS)
 
 
 def _analysis_args(parser: argparse.ArgumentParser) -> None:
@@ -146,8 +116,7 @@ def _analysis_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="enable opt-in AST-aware semantic block extraction (ASBE)",
     )
-    parser.add_argument("--output", help="optional report file outside the analyzed repository")
-    parser.add_argument("--overwrite", action="store_true", help="replace an existing report file")
+    _add_hidden_legacy_output_args(parser)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -162,18 +131,15 @@ def build_parser() -> argparse.ArgumentParser:
     validate = commands.add_parser("validate", help="summarize an already executed validation manifest")
     validate.add_argument("manifest")
     validate.add_argument("--commit", help="require evidence for this full commit ID")
-    validate.add_argument("--output")
-    validate.add_argument("--overwrite", action="store_true")
+    _add_hidden_legacy_output_args(validate)
     compare = commands.add_parser("compare", help="compare matched raw-label prediction reports")
     compare.add_argument("left")
     compare.add_argument("right")
-    compare.add_argument("--output")
-    compare.add_argument("--overwrite", action="store_true")
+    _add_hidden_legacy_output_args(compare)
     report = commands.add_parser("report", help="render a saved analysis report")
     report.add_argument("input")
     report.add_argument("--format", choices=("json", "markdown"), default="markdown")
-    report.add_argument("--output")
-    report.add_argument("--overwrite", action="store_true")
+    _add_hidden_legacy_output_args(report)
     recover = commands.add_parser(
         "recover",
         help="display non-destructive manual cleanup guidance for abandoned run files",
@@ -185,25 +151,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _run(args: argparse.Namespace, deadline: float | None = None) -> int:
+    if getattr(args, "output", None) is not None or getattr(args, "overwrite", False):
+        raise InputError(
+            "--output and --overwrite are unsupported; AiHumanifier writes sanitized reports to stdout only"
+        )
+
     if args.command in {"audit", "analyze", "critique", "refine"}:
         active_deadline = time.monotonic() + AUDIT_TIMEOUT_SECONDS if deadline is None else deadline
         commit_id = _resolve_target_commit(args, active_deadline)
-        report, run_id = _analysis_report(args, commit_id, active_deadline)
+        report = _analysis_report(args, commit_id, active_deadline)
         if args.command == "refine":
             result: Any = refinement_plan(report)
         elif args.command == "critique":
             result = render_markdown(report)
         else:
             result = report.to_dict()
-        _output(
-            result,
-            args,
-            args.root,
-            deadline=active_deadline,
-            run_id=run_id,
-            source_commit=report.source_commit,
-            findings_count=len(report.findings),
-        )
+        _output(result, deadline=active_deadline)
         return 0
 
     if args.command == "recover":
@@ -227,24 +190,23 @@ def _run(args: argparse.Namespace, deadline: float | None = None) -> int:
 
     if args.command == "validate":
         manifest = load_json_file(args.manifest)
-        _output(summarize_validation_manifest(manifest, args.commit), args)
+        _output(summarize_validation_manifest(manifest, args.commit))
         return 0
 
     if args.command == "compare":
         left = load_json_file(args.left)
         right = load_json_file(args.right)
-        _output(compare_prediction_reports(left, right), args)
+        _output(compare_prediction_reports(left, right))
         return 0
 
     if args.command == "report":
         data = load_json_file(args.input)
         if args.format == "markdown":
-            rendered = render_markdown(data)
-            value: bytes | str = rendered.encode("utf-8") if args.output else rendered
+            value: bytes | str = render_markdown(data)
         else:
             validated = validate_report_document(data, allowed_kinds=("analysis_report", "refinement_plan"))
             value = to_json_bytes(validated)
-        _output(value, args)
+        _output(value)
         return 0
 
     raise InputError("unknown command")
