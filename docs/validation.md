@@ -26,7 +26,7 @@ aihumanifier recover --help
 
 The synthetic offline suite verifies:
 - Deterministic committed-blob inventory, literal path inclusion/exclusion, `HEAD` resolution vs full `--commit` pinning, cumulative skipped-blob byte budgeting, secret-indicator redaction, and repository non-mutation.
-- `.git` traversal/alternate/reparse-point/junction/symlink blocking, unsafe `.git/config` rejection, bounded child subprocess output/timeout enforcement, bounded scratch cleanup, and safe orphan recovery (`recover` / `recover_run_orphans`).
+- `.git` traversal/alternate/reparse-point/junction/symlink blocking, unsafe `.git/config` rejection, bounded child subprocess output/timeout enforcement, failure-residue retention on aborted `--overwrite` writes, and non-destructive manual recovery guidance (`recover` / `recover_run_orphans`) that never deletes or enumerates files even under concurrent junction-race attempts.
 - Strict JSON decoding (nesting depth, node count, duplicate keys, lone surrogates, finite numbers, integer-digit bounds, circular structures), closed report schemas, forged ASBE capability flag blocking, and Markdown/HTML escaping.
 - Optional pinned Tree-sitter JavaScript AST diagnostics (`JS-COMPLEXITY-001`, `JS-REDUNDANCY-001`), explicit `lexical_fallback` / `partial_parse` / `depth_limit`, stdlib `lexical_structural` diagnostics (`JS-NESTING-001`, `JS-FILE-SIZE-001`), ASBE 100% UTF-8 coverage, bounded dependency context, and detector-independent refinement plans.
 - Native wheel/sdist packaging and clean installation without MCP dependencies or scripts.

@@ -12,7 +12,8 @@ Use AiHumanifier natively to collect local, reproducible, read-only evidence abo
 - Reads committed Git objects with hooks, replace objects, and `core.fsmonitor` disabled, rejecting symlinks, Windows reparse points, redirected `.git` metadata, and unsafe Git config directives. Never checks out, executes, or modifies the target repository.
 - OS/IDE filesystem access is not proof of license, copyright permission, or external disclosure rights. AiHumanifier adds no network transport or inference call; note that model-hosted IDE environments may transmit conversation context under their own policy.
 - Enforces 1 MiB/file, 20 MiB cumulative source budget, 4 MiB output report limit, bounded Git subprocess output/timeout guards, 300 s cooperative audit timeout (`ITIMER_REAL` additionally on POSIX main thread), and best-effort 512 MiB in-process RSS budget checking (OS cgroups are not enforced natively on Windows).
-- Reports omit raw source text by default, block secret indicators and forbidden source keys, escape Markdown/HTML syntax, reject `.git` and reparse/symlink output destinations, and require `--overwrite` to replace existing files.
+- Reports omit raw source text by default, block secret indicators and forbidden source keys, escape Markdown/HTML syntax, reject `.git` and reparse/symlink output destinations, require `--overwrite` to replace existing files, and retain any aborted temporary `--output` residue for manual inspection rather than performing automatic deletion.
+- `aihumanifier recover` is non-destructive on all platforms: it emits explicit manual cleanup instructions (`MANUAL_CLEANUP_REQUIRED`) without deleting, renaming, traversing, or enumerating abandoned files.
 - Never use detector scores or labels to guide edits or evade detectors; treat every finding and plan as a prompt for human review.
 
 ## Native commands

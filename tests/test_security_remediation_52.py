@@ -140,7 +140,7 @@ class SecurityRemediation52Tests(unittest.TestCase):
             with self.assertRaises(ScopeError):
                 to_json_bytes(bad_prop)
 
-    def test_forced_termination_orphan_recovery_and_retry(self) -> None:
+    def test_abandoned_temp_residue_manual_recovery_and_retry(self) -> None:
         temporary, root, commit = make_repository({"src/a.js": "export const a = 1;\n"})
         self.addCleanup(temporary.cleanup)
         ws_dir = Path(tempfile.mkdtemp(prefix="aihumanifier-recover-ws-"))
@@ -149,6 +149,7 @@ class SecurityRemediation52Tests(unittest.TestCase):
             os.chmod(ws_dir, 0o700)
 
         report_path = ws_dir / "report.json"
+        report_path.write_text("{}\n", encoding="utf-8")
         scope = build_audit_scope(root, commit)
         run_id = scope.scope_id[:16]
 
@@ -157,19 +158,19 @@ class SecurityRemediation52Tests(unittest.TestCase):
         other_run_orphan = ws_dir / ".aihumanifier-0123456789abcdef-other.tmp"
         other_run_orphan.write_text("other run", encoding="utf-8")
 
-        # Simulate forced abrupt termination during atomic publication (pre_link)
+        # Simulate abrupt termination during atomic overwrite replacement
         child_code = (
             "import os; from pathlib import Path; "
             "import aihumanifier.reporting as r; "
-            "r.os.link = lambda s, d: os._exit(137); "
-            f"r.write_report_file(Path({repr(os.fspath(report_path))}), b'{{}}\\n', run_id={repr(run_id)})"
+            "r.os.replace = lambda s, d: os._exit(137); "
+            f"r.write_report_file(Path({repr(os.fspath(report_path))}), b'{{}}\\n', overwrite=True, run_id={repr(run_id)})"
         )
         env = dict(os.environ)
         env["PYTHONPATH"] = os.fspath(REPO_ROOT / "src")
         killed = subprocess.run([sys.executable, "-B", "-c", child_code], env=env, capture_output=True, check=False)
         self.assertEqual(killed.returncode, 137)
 
-        orphans_before = [p.name for p in ws_dir.iterdir() if p.name.startswith(f".aihumanifier-{run_id}-")]
+        orphans_before = [p for p in ws_dir.iterdir() if p.name.startswith(f".aihumanifier-{run_id}-")]
         self.assertEqual(len(orphans_before), 1)
 
         scratch_dir = ws_dir / "scratch"
@@ -183,24 +184,27 @@ class SecurityRemediation52Tests(unittest.TestCase):
         )
         self.assertEqual(rec.returncode, 0, msg=rec.stderr)
         rec_data = json.loads(rec.stdout)
-        self.assertEqual(rec_data["status"], "CLEAN")
-        self.assertEqual(rec_data["removed_orphans"], orphans_before)
-        self.assertTrue(rec_data["scratch_removed"])
+        self.assertEqual(rec_data["status"], "MANUAL_CLEANUP_REQUIRED")
+        self.assertFalse(rec_data["automatic_deletion_performed"])
+        self.assertFalse(rec_data["directory_enumerated"])
+        self.assertEqual(rec_data["orphan_filename_pattern"], f".aihumanifier-{run_id}-*.tmp")
+        self.assertTrue(orphans_before[0].exists())
         self.assertTrue(unrelated_file.exists())
         self.assertTrue(other_run_orphan.exists())
-        self.assertFalse(scratch_dir.exists())
+        self.assertTrue(scratch_dir.exists())
 
+        retry_out = ws_dir / "retry-report.json"
         retry = _run_cli(
             "audit",
             "--root", os.fspath(root),
             "--commit", commit,
             "--allowed-root", os.fspath(root),
-            "--output", os.fspath(report_path),
+            "--output", os.fspath(retry_out),
         )
         self.assertEqual(retry.returncode, 0, msg=retry.stderr)
-        self.assertTrue(report_path.is_file())
+        self.assertTrue(retry_out.is_file())
 
-    def test_recovery_rejects_reparse_hardlinks_and_nonempty_scratch(self) -> None:
+    def test_manual_recovery_rejects_reparse_and_preserves_hardlinks_and_nonempty_scratch(self) -> None:
         ws_dir = Path(tempfile.mkdtemp(prefix="aihumanifier-unsafe-recover-"))
         self.addCleanup(shutil.rmtree, ws_dir, True)
         if os.name == "posix":
@@ -211,34 +215,30 @@ class SecurityRemediation52Tests(unittest.TestCase):
         victim.write_text("precious", encoding="utf-8")
 
         run_id = "abcdef0123456789"
-        # 1. Directory junction/symlink masquerading as run-owned orphan
-        sym = ws_dir / f".aihumanifier-{run_id}-sym.tmp"
-        make_dir_junction_or_symlink(sym, outside)
-        self.addCleanup(remove_dir_junction_or_symlink, sym)
-        with self.assertRaisesRegex(ScopeError, "CLEANUP_INCOMPLETE"):
-            recover_run_orphans(ws_dir, report_parent=ws_dir, run_id=run_id)
-        self.assertTrue(sym.exists() or sym.is_symlink())
+        # 1. Reparse/junction target directory is rejected without deleting anything
+        sym_dir = ws_dir / "sym_reports"
+        make_dir_junction_or_symlink(sym_dir, outside)
+        self.addCleanup(remove_dir_junction_or_symlink, sym_dir)
+        with self.assertRaisesRegex(ScopeError, "MANUAL_CLEANUP_REQUIRED"):
+            recover_run_orphans(ws_dir, report_parent=sym_dir, run_id=run_id)
         self.assertEqual(victim.read_text(encoding="utf-8"), "precious")
-        remove_dir_junction_or_symlink(sym)
+        remove_dir_junction_or_symlink(sym_dir)
 
-        # 2. Hard-linked file masquerading as run-owned orphan
+        # 2. Hard-linked orphan and non-empty scratch remain untouched under non-destructive recovery
         real_file = ws_dir / "original.txt"
         real_file.write_text("keep", encoding="utf-8")
         hard = ws_dir / f".aihumanifier-{run_id}-hard.tmp"
         os.link(real_file, hard)
-        with self.assertRaisesRegex(ScopeError, "CLEANUP_INCOMPLETE"):
-            recover_run_orphans(ws_dir, report_parent=ws_dir, run_id=run_id)
-        self.assertTrue(hard.exists())
-        self.assertTrue(real_file.exists())
-        hard.unlink()
-
-        # 3. Non-empty scratch directory must never be recursively deleted
         scratch = ws_dir / "scratch"
         scratch.mkdir(mode=0o700)
         nested = scratch / "unexpected.txt"
         nested.write_text("retain me", encoding="utf-8")
-        with self.assertRaisesRegex(ScopeError, "CLEANUP_INCOMPLETE"):
-            recover_run_orphans(ws_dir, report_parent=ws_dir, run_id=run_id, scratch_path=scratch)
+
+        res = recover_run_orphans(ws_dir, report_parent=ws_dir, run_id=run_id, scratch_path=scratch)
+        self.assertEqual(res["status"], "MANUAL_CLEANUP_REQUIRED")
+        self.assertFalse(res["automatic_deletion_performed"])
+        self.assertTrue(hard.exists())
+        self.assertTrue(real_file.exists())
         self.assertTrue(nested.exists())
 
 

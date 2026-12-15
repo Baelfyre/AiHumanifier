@@ -9,15 +9,13 @@ import math
 import os
 import re
 import tempfile
-import time
 from pathlib import Path
 from typing import Any
 
 from .contracts import AnalysisReport
 from .errors import InputError, ScopeError
 from .security import (
-    CLEANUP_TIMEOUT_SECONDS,
-    check_deadline,
+    _any_reparse_component,
     has_secret_indicator,
     is_reparse_or_symlink,
     safe_repo_path,
@@ -1004,11 +1002,11 @@ def write_report_file(
     overwrite: bool = False,
     run_id: str | None = None,
 ) -> Path:
-    """Atomically create a report; replacement requires an explicit flag."""
+    """Atomically create a report; replacement requires an explicit flag and retains failure residue."""
     if run_id is not None and (not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id)):
         raise InputError("run_id must be a lowercase 16-64 character hex identifier")
     raw_destination = Path(path).expanduser()
-    if is_reparse_or_symlink(raw_destination) or is_reparse_or_symlink(raw_destination.parent):
+    if is_reparse_or_symlink(raw_destination) or _any_reparse_component(Path(os.path.abspath(os.fspath(raw_destination.parent)))):
         raise InputError("report destination cannot be a symbolic link or reparse point")
     destination = raw_destination.resolve(strict=False)
     if any(part.lower() == ".git" for part in destination.parts):
@@ -1021,6 +1019,22 @@ def write_report_file(
     if len(content) > MAX_REPORT_BYTES:
         raise ScopeError(f"report exceeds the {MAX_REPORT_BYTES}-byte output limit")
 
+    if not overwrite:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            handle = os.open(os.fspath(destination), flags, 0o600)
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except FileExistsError as exc:
+            raise InputError("report destination exists; pass --overwrite to replace it") from exc
+        except OSError as exc:
+            raise InputError(
+                "report could not be written atomically; inspect and remove any leftover file manually"
+            ) from exc
+        return destination
+
     prefix = f".aihumanifier-{run_id}-" if run_id is not None else ".aihumanifier-"
     handle, temporary_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=parent)
     temporary = Path(temporary_name)
@@ -1029,20 +1043,11 @@ def write_report_file(
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        if overwrite:
-            os.replace(temporary, destination)
-        else:
-            os.link(temporary, destination)
-            temporary.unlink()
-    except FileExistsError as exc:
-        raise InputError("report destination exists; pass --overwrite to replace it") from exc
+        os.replace(temporary, destination)
     except OSError as exc:
-        raise InputError("report could not be written atomically") from exc
-    finally:
-        cleanup_deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
-        if temporary.exists() or temporary.is_symlink():
-            check_deadline(cleanup_deadline, label="scratch cleanup")
-            temporary.unlink(missing_ok=True)
+        raise InputError(
+            "report could not be written atomically; inspect and remove any leftover temporary file manually"
+        ) from exc
     return destination
 
 

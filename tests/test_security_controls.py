@@ -13,7 +13,6 @@ from aihumanifier.errors import InputError, ScopeError
 from aihumanifier.inventory import inventory_git
 from aihumanifier.reporting import MAX_REPORT_BYTES, render_markdown, sanitize_report_data, to_json_bytes, write_report_file
 from aihumanifier.security import (
-    bounded_scratch_dir,
     check_deadline,
     check_memory_budget,
     safe_repo_path,
@@ -100,22 +99,40 @@ class SecurityControlsTests(unittest.TestCase):
         with self.assertRaises(ScopeError):
             to_json_bytes(oversized)
 
-    def test_bounded_scratch_dir_cleanup_and_timeout(self) -> None:
-        created_path: Path | None = None
-        with bounded_scratch_dir() as scratch:
-            created_path = scratch
-            self.assertTrue(scratch.is_dir())
-            if os.name == "posix":
-                self.assertEqual(scratch.stat().st_mode & 0o777, 0o700)
-            (scratch / "nested" / "sub").mkdir(parents=True)
-            (scratch / "nested" / "sub" / "artifact.tmp").write_text("temp", encoding="utf-8")
-        self.assertIsNotNone(created_path)
-        self.assertFalse(created_path.exists())
+    def test_write_report_file_atomic_and_retains_failure_residue(self) -> None:
+        out_dir = tempfile.TemporaryDirectory(prefix="aihumanifier-atomic-out-")
+        self.addCleanup(out_dir.cleanup)
+        out_root = Path(out_dir.name)
+        target = out_root / "report.json"
 
-        with patch("aihumanifier.security.time.monotonic", side_effect=[100.0, 200.0]):
-            with self.assertRaises(ScopeError):
-                with bounded_scratch_dir(timeout_seconds=1.0) as scratch_timeout:
-                    (scratch_timeout / "file.txt").write_text("x", encoding="utf-8")
+        # overwrite=False uses O_CREAT | O_EXCL with zero leftover .tmp files
+        write_report_file(target, b'{"v":1}\n', overwrite=False)
+        self.assertEqual(target.read_bytes(), b'{"v":1}\n')
+        self.assertEqual([p.name for p in out_root.iterdir()], ["report.json"])
+        with self.assertRaises(InputError):
+            write_report_file(target, b'{"v":2}\n', overwrite=False)
+        self.assertEqual(target.read_bytes(), b'{"v":1}\n')
+
+        # overwrite=True succeeds cleanly and leaves no temp file
+        write_report_file(target, b'{"v":3}\n', overwrite=True)
+        self.assertEqual(target.read_bytes(), b'{"v":3}\n')
+
+        # Simulated os.replace failure during overwrite retains failure residue instead of unsafe path unlink
+        with patch("aihumanifier.reporting.os.replace", side_effect=OSError("simulated replace failure")):
+            with self.assertRaisesRegex(InputError, "inspect and remove"):
+                write_report_file(target, b'{"v":4}\n', overwrite=True, run_id="0123456789abcdef")
+        leftovers = [p for p in out_root.iterdir() if p.name.startswith(".aihumanifier-0123456789abcdef-")]
+        self.assertEqual(len(leftovers), 1)
+        self.assertEqual(target.read_bytes(), b'{"v":3}\n')
+
+        # Ancestor reparse/junction rejected fail-closed
+        outside = tempfile.TemporaryDirectory(prefix="aihumanifier-outside-parent-")
+        self.addCleanup(outside.cleanup)
+        linked_parent = out_root / "linked_parent"
+        make_dir_junction_or_symlink(linked_parent, Path(outside.name))
+        self.addCleanup(remove_dir_junction_or_symlink, linked_parent)
+        with self.assertRaises(InputError):
+            write_report_file(linked_parent / "sub.json", b"{}\n")
 
     def test_report_sanitization_and_output_guards(self) -> None:
         with self.assertRaises(ScopeError):

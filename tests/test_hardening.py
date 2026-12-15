@@ -16,7 +16,7 @@ from aihumanifier.asbe import extract_semantic_blocks
 from aihumanifier.contracts import ParseSummary, SourceUnit
 from aihumanifier.errors import ScopeError
 from aihumanifier.inventory import _bounded_git, inventory_git
-from aihumanifier.security import audit_wall_guard, empty_run_scratch
+from aihumanifier.security import audit_wall_guard
 from tests.helpers import (
     authorized_inventory,
     make_dir_junction_or_symlink,
@@ -93,17 +93,23 @@ class HardeningTests(unittest.TestCase):
         if hasattr(signal, "getitimer") and hasattr(signal, "ITIMER_REAL"):
             self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
 
-    def test_scratch_lifecycle_refuses_unexpected_contents(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            scratch = Path(tmp) / "scratch"
-            with empty_run_scratch(scratch):
-                self.assertTrue(scratch.is_dir())
-            self.assertFalse(scratch.exists())
-            with self.assertRaisesRegex(ScopeError, "CLEANUP_INCOMPLETE"):
-                with empty_run_scratch(scratch):
-                    (scratch / "synthetic.txt").write_text("fixture", encoding="utf-8")
-            self.assertTrue((scratch / "synthetic.txt").exists())
-            shutil.rmtree(scratch, ignore_errors=True)
+    def test_destructive_scratch_and_win32_recovery_helpers_removed(self) -> None:
+        import aihumanifier.security as security_mod
+
+        repo_root = Path(__file__).resolve().parents[1]
+        for symbol in (
+            "empty_run_scratch",
+            "bounded_scratch_dir",
+            "_recover_run_orphans_portable",
+            "_win_delete_handle",
+            "_win_open_dir_root",
+        ):
+            self.assertFalse(hasattr(security_mod, symbol), f"{symbol} should be removed")
+
+        for rel in ("src/aihumanifier/security.py", "src/aihumanifier/reporting.py"):
+            src = (repo_root / rel).read_text(encoding="utf-8")
+            for forbidden in ("unlink", "rmdir", "rmtree", "SetFileInformationByHandle", "NtOpenFile"):
+                self.assertNotIn(forbidden, src, f"{forbidden} unexpectedly found in {rel}")
 
     def test_asbe_uses_bounded_adapter_and_explicit_fallback(self) -> None:
         blob = b"const x=1;"

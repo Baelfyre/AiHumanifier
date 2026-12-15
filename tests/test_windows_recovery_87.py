@@ -1,265 +1,190 @@
 # @codebase_provenance_JEO
-"""Regression tests for SEC-86-001: Windows handle-pinned and handle-relative orphan/scratch recovery."""
+"""Regression tests for non-destructive recovery and immunity to Task 86 & Task 88 races."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-import aihumanifier.security as security
-from aihumanifier.errors import ScopeError
-from aihumanifier.security import empty_run_scratch, recover_run_orphans
+from aihumanifier.errors import InputError, ScopeError
+from aihumanifier.security import recover_run_orphans
+from tests.helpers import make_dir_junction_or_symlink, remove_dir_junction_or_symlink
 
-
-def _mk_junction(link_path: Path, target_dir: Path) -> None:
-    subprocess.run(
-        ["cmd", "/c", "mklink", "/J", os.fspath(link_path), os.fspath(target_dir)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-
-def _rm_junction(link_path: Path) -> None:
-    if link_path.is_junction():
-        os.rmdir(link_path)
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest().upper()
 
 
-@unittest.skipUnless(os.name == "nt", "Windows handle-pinned recovery checks require Windows")
-class WindowsRecovery87Tests(unittest.TestCase):
-    def _fixture(self) -> tuple[Path, Path, Path, Path, str, str]:
-        root = Path(tempfile.mkdtemp(prefix="aihumanifier-win87-"))
+def _deny_destructive_and_enumeration(stack: ExitStack) -> None:
+    """Assert zero destructive filesystem operations or directory enumerations occur."""
+    for target, err in (
+        ("aihumanifier.security.os.unlink", "unlink must not be called"),
+        ("aihumanifier.security.os.rmdir", "rmdir must not be called"),
+        ("aihumanifier.security.os.remove", "remove must not be called"),
+        ("aihumanifier.security.os.rename", "rename must not be called"),
+        ("aihumanifier.security.os.listdir", "listdir must not be called"),
+        ("aihumanifier.security.os.scandir", "scandir must not be called"),
+    ):
+        stack.enter_context(patch(target, side_effect=AssertionError(err)))
+
+
+class NondestructiveRecovery89Tests(unittest.TestCase):
+    def test_task86_parent_junction_race_cannot_delete_outside_sentinel(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="aihumanifier-t86-nondestr-"))
         self.addCleanup(shutil.rmtree, root, True)
         workspace = root / "workspace"
         report_parent = workspace / "reports"
+        moved_parent = workspace / "reports-original"
         outside = root / "outside-workspace"
         workspace.mkdir()
         report_parent.mkdir()
         outside.mkdir()
+
         run_id = "86a5c2d91f7043be"
         orphan_name = f".aihumanifier-{run_id}-orphan.tmp"
-        (report_parent / orphan_name).write_bytes(b"synthetic orphan\n")
-        (outside / orphan_name).write_bytes(b"outside sentinel payload\n")
-        (outside / "preserve.txt").write_bytes(b"keep outside control\n")
-        return root, workspace, report_parent, outside, run_id, orphan_name
-
-    def test_post_check_pre_delete_junction_race_blocked_and_confined(self) -> None:
-        root, workspace, report_parent, outside, run_id, orphan_name = self._fixture()
-        moved = workspace / "reports-moved"
+        orphan = report_parent / orphan_name
         outside_sentinel = outside / orphan_name
+        outside_control = outside / "preserve.txt"
+        orphan.write_bytes(b"synthetic orphan fixture\n")
+        outside_sentinel.write_bytes(b"synthetic outside-workspace sentinel\n")
+        outside_control.write_bytes(b"preserve\n")
+
+        orphan_hash = _sha256(orphan)
         sentinel_hash = _sha256(outside_sentinel)
-        control_hash = _sha256(outside / "preserve.txt")
+        control_hash = _sha256(outside_control)
 
-        real_delete = security._win_delete_handle
-        swap_errors: list[BaseException] = []
+        report_parent.rename(moved_parent)
+        make_dir_junction_or_symlink(report_parent, outside)
+        self.addCleanup(remove_dir_junction_or_symlink, report_parent)
 
-        def hook_delete(handle: int) -> None:
-            try:
-                report_parent.rename(moved)
-                _mk_junction(report_parent, outside)
-            except BaseException as exc:
-                swap_errors.append(exc)
-            real_delete(handle)
+        with ExitStack() as stack:
+            _deny_destructive_and_enumeration(stack)
+            with self.assertRaisesRegex(ScopeError, "MANUAL_CLEANUP_REQUIRED"):
+                recover_run_orphans(workspace, report_parent=report_parent, run_id=run_id)
 
-        self.addCleanup(_rm_junction, report_parent)
-        with patch("aihumanifier.security._win_delete_handle", side_effect=hook_delete):
-            res = recover_run_orphans(workspace, report_parent=report_parent, run_id=run_id)
-
-        self.assertEqual(res["status"], "CLEAN")
-        self.assertEqual(res["removed_orphans"], [orphan_name])
-        self.assertEqual(len(swap_errors), 1)
-        self.assertIsInstance(swap_errors[0], PermissionError)
-        self.assertEqual(getattr(swap_errors[0], "winerror", None), 32)
+        remove_dir_junction_or_symlink(report_parent)
         self.assertTrue(outside_sentinel.exists())
         self.assertEqual(_sha256(outside_sentinel), sentinel_hash)
-        self.assertEqual(_sha256(outside / "preserve.txt"), control_hash)
-        self.assertFalse((report_parent / orphan_name).exists())
+        self.assertEqual(_sha256(outside_control), control_hash)
+        self.assertEqual(_sha256(moved_parent / orphan_name), orphan_hash)
 
-    def test_ancestor_workspace_substitution_blocked_while_pinned(self) -> None:
-        root, workspace, report_parent, outside, run_id, orphan_name = self._fixture()
-        moved_ws = root / "workspace-moved"
-        outside_sentinel = outside / orphan_name
+    def test_task88_ancestor_junction_race_cannot_delete_outside_sentinel(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="aihumanifier-t88-nondestr-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        anchor = root / "anchor"
+        moved_anchor = root / "anchor-original"
+        outside_anchor = root / "outside-anchor"
+        workspace = anchor / "workspace"
+        reports = workspace / "reports"
+        outside_reports = outside_anchor / "workspace" / "reports"
+        reports.mkdir(parents=True)
+        outside_reports.mkdir(parents=True)
+
+        run_id = "e088f1a7b6d4902c"
+        orphan_name = f".aihumanifier-{run_id}-orphan.tmp"
+        original_orphan = reports / orphan_name
+        outside_sentinel = outside_reports / orphan_name
+        original_orphan.write_bytes(b"synthetic authorized-workspace orphan\n")
+        outside_sentinel.write_bytes(b"synthetic outside-workspace sentinel\n")
+
+        orig_hash = _sha256(original_orphan)
         sentinel_hash = _sha256(outside_sentinel)
 
-        real_delete = security._win_delete_handle
-        swap_errors: list[BaseException] = []
+        anchor.rename(moved_anchor)
+        make_dir_junction_or_symlink(anchor, outside_anchor)
+        self.addCleanup(remove_dir_junction_or_symlink, anchor)
 
-        def hook_delete(handle: int) -> None:
-            try:
-                workspace.rename(moved_ws)
-                _mk_junction(workspace, outside)
-            except BaseException as exc:
-                swap_errors.append(exc)
-            real_delete(handle)
+        with ExitStack() as stack:
+            _deny_destructive_and_enumeration(stack)
+            with self.assertRaisesRegex(ScopeError, "MANUAL_CLEANUP_REQUIRED"):
+                recover_run_orphans(workspace, report_parent=reports, run_id=run_id)
 
-        self.addCleanup(_rm_junction, workspace)
-        with patch("aihumanifier.security._win_delete_handle", side_effect=hook_delete):
-            res = recover_run_orphans(workspace, report_parent=report_parent, run_id=run_id)
-
-        self.assertEqual(res["status"], "CLEAN")
-        self.assertEqual(res["removed_orphans"], [orphan_name])
-        self.assertEqual(len(swap_errors), 1)
-        self.assertIsInstance(swap_errors[0], PermissionError)
-        self.assertEqual(getattr(swap_errors[0], "winerror", None), 32)
+        remove_dir_junction_or_symlink(anchor)
+        self.assertTrue(outside_sentinel.exists())
         self.assertEqual(_sha256(outside_sentinel), sentinel_hash)
+        self.assertEqual(_sha256(moved_anchor / "workspace" / "reports" / orphan_name), orig_hash)
 
-    def test_pre_open_parent_junction_substitution_fails_closed(self) -> None:
-        _, workspace, report_parent, outside, run_id, orphan_name = self._fixture()
-        moved = workspace / "reports-original"
-        outside_sentinel = outside / orphan_name
-        sentinel_hash = _sha256(outside_sentinel)
+    def test_recovery_is_bounded_and_independent_of_directory_size(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="aihumanifier-500-nondestr-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        ws = root / "ws"
+        reports = ws / "reports"
+        reports.mkdir(parents=True)
+        run_id = "0123456789abcdef"
+        for idx in range(500):
+            (reports / f".aihumanifier-{run_id}-{idx:04d}.tmp").write_bytes(b"x")
 
-        real_open_rel = security._win_open_relative
-        swapped = False
+        with ExitStack() as stack:
+            _deny_destructive_and_enumeration(stack)
+            res = recover_run_orphans(ws, report_parent=reports, run_id=run_id)
 
-        def hook_open(parent_h: int, name: str, **kwargs: int) -> int:
-            nonlocal swapped
-            if not swapped and name == "reports":
-                swapped = True
-                report_parent.rename(moved)
-                _mk_junction(report_parent, outside)
-            return real_open_rel(parent_h, name, **kwargs)
+        self.assertEqual(res["status"], "MANUAL_CLEANUP_REQUIRED")
+        self.assertFalse(res["automatic_deletion_performed"])
+        self.assertFalse(res["directory_enumerated"])
+        self.assertNotEqual(res["status"], "CLEAN")
+        for idx in range(500):
+            self.assertTrue((reports / f".aihumanifier-{run_id}-{idx:04d}.tmp").exists())
 
-        self.addCleanup(_rm_junction, report_parent)
-        with patch("aihumanifier.security._win_open_relative", side_effect=hook_open):
-            with self.assertRaisesRegex(ScopeError, "CLEANUP_INCOMPLETE"):
-                recover_run_orphans(workspace, report_parent=report_parent, run_id=run_id)
-
-        self.assertTrue(swapped)
-        self.assertTrue((moved / orphan_name).exists())
-        self.assertEqual(_sha256(outside_sentinel), sentinel_hash)
-
-    def test_concurrent_target_substitution_to_hardlink_and_junction_rejected(self) -> None:
-        _, workspace, report_parent, outside, run_id, orphan_name = self._fixture()
-        outside_sentinel = outside / orphan_name
-        sentinel_hash = _sha256(outside_sentinel)
-
-        # (a) Swap target file to a hardlink right before opening target handle
-        linked_source = report_parent / "keep-hardlink-source.txt"
-        linked_source.write_bytes(b"precious hardlinked source\n")
-        real_open_rel = security._win_open_relative
-        swapped_hardlink = False
-
-        def hook_hardlink(parent_h: int, name: str, **kwargs: int) -> int:
-            nonlocal swapped_hardlink
-            if not swapped_hardlink and name == orphan_name:
-                swapped_hardlink = True
-                (report_parent / orphan_name).unlink()
-                os.link(linked_source, report_parent / orphan_name)
-            return real_open_rel(parent_h, name, **kwargs)
-
-        with patch("aihumanifier.security._win_open_relative", side_effect=hook_hardlink):
-            with self.assertRaisesRegex(ScopeError, "CLEANUP_INCOMPLETE"):
-                recover_run_orphans(workspace, report_parent=report_parent, run_id=run_id)
-
-        self.assertTrue(swapped_hardlink)
-        self.assertTrue(linked_source.exists())
-        self.assertTrue((report_parent / orphan_name).exists())
-        (report_parent / orphan_name).unlink()
-
-        # (b) Swap target name to an NTFS junction right before opening target handle
-        junc_name = f".aihumanifier-{run_id}-junc.tmp"
-        (report_parent / junc_name).write_bytes(b"temporary\n")
-        swapped_junc = False
-
-        def hook_junc(parent_h: int, name: str, **kwargs: int) -> int:
-            nonlocal swapped_junc
-            if not swapped_junc and name == junc_name:
-                swapped_junc = True
-                (report_parent / junc_name).unlink()
-                _mk_junction(report_parent / junc_name, outside)
-            return real_open_rel(parent_h, name, **kwargs)
-
-        self.addCleanup(_rm_junction, report_parent / junc_name)
-        with patch("aihumanifier.security._win_open_relative", side_effect=hook_junc):
-            with self.assertRaisesRegex(ScopeError, "CLEANUP_INCOMPLETE"):
-                recover_run_orphans(workspace, report_parent=report_parent, run_id=run_id)
-
-        self.assertTrue(swapped_junc)
-        self.assertEqual(_sha256(outside_sentinel), sentinel_hash)
-        self.assertEqual(_sha256(outside / "preserve.txt"), _sha256(outside / "preserve.txt"))
-
-    def test_scratch_removal_race_and_nonempty_preservation(self) -> None:
-        _, workspace, report_parent, outside, run_id, orphan_name = self._fixture()
-        (report_parent / orphan_name).unlink()
-        scratch = workspace / "scratch"
+    def test_normal_manual_recovery_and_malformed_inputs(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="aihumanifier-valid-nondestr-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        ws = root / "ws"
+        reports = ws / "reports"
+        scratch = ws / "scratch"
+        reports.mkdir(parents=True)
         scratch.mkdir()
-        moved_scratch = workspace / "scratch-moved"
-        outside_sentinel = outside / orphan_name
-        sentinel_hash = _sha256(outside_sentinel)
+        run_id = "0123456789abcdef"
 
-        real_delete = security._win_delete_handle
-        swap_errors: list[BaseException] = []
+        res = recover_run_orphans(ws, report_parent=reports, run_id=run_id, scratch_path=scratch)
+        self.assertEqual(res["status"], "MANUAL_CLEANUP_REQUIRED")
+        self.assertFalse(res["automatic_deletion_performed"])
+        self.assertFalse(res["directory_enumerated"])
+        self.assertEqual(res["orphan_filename_pattern"], f".aihumanifier-{run_id}-*.tmp")
+        self.assertTrue(any(run_id in line for line in res["instructions"]))
 
-        def hook_scratch_delete(handle: int) -> None:
-            try:
-                scratch.rename(moved_scratch)
-                _mk_junction(scratch, outside)
-            except BaseException as exc:
-                swap_errors.append(exc)
-            real_delete(handle)
+        # Malformed inputs & containment violations
+        for bad_run_id in ("short", "UPPERCASE01234567", "../escape", ""):
+            with self.assertRaises(InputError):
+                recover_run_orphans(ws, report_parent=reports, run_id=bad_run_id)
+        with self.assertRaises(ScopeError):
+            recover_run_orphans(ws, report_parent=reports, run_id=run_id, timeout_seconds=0)
+        with self.assertRaises(ScopeError):
+            recover_run_orphans(ws, report_parent=root, run_id=run_id)
+        with self.assertRaises(ScopeError):
+            recover_run_orphans(ws, report_parent=reports, run_id=run_id, scratch_path=ws)
 
-        self.addCleanup(_rm_junction, scratch)
-        with patch("aihumanifier.security._win_delete_handle", side_effect=hook_scratch_delete):
-            res = recover_run_orphans(workspace, report_parent=report_parent, run_id=run_id, scratch_path=scratch)
+        git_dir = ws / ".git"
+        git_dir.mkdir()
+        with self.assertRaises(ScopeError):
+            recover_run_orphans(ws, report_parent=git_dir, run_id=run_id)
 
-        self.assertTrue(res["scratch_removed"])
-        self.assertFalse(scratch.exists())
-        self.assertEqual(len(swap_errors), 1)
-        self.assertIsInstance(swap_errors[0], PermissionError)
-        self.assertEqual(getattr(swap_errors[0], "winerror", None), 32)
-        self.assertEqual(_sha256(outside_sentinel), sentinel_hash)
-
-        # empty_run_scratch also pins handle across block and refuses unexpected entries
-        live_scratch = workspace / "live-scratch"
-        live_errors: list[BaseException] = []
-        with empty_run_scratch(live_scratch):
-            try:
-                live_scratch.rename(workspace / "live-moved")
-            except BaseException as exc:
-                live_errors.append(exc)
-        self.assertFalse(live_scratch.exists())
-        self.assertEqual(len(live_errors), 1)
-        self.assertEqual(getattr(live_errors[0], "winerror", None), 32)
-
-        nonempty_scratch = workspace / "nonempty-scratch"
-        with self.assertRaisesRegex(ScopeError, "CLEANUP_INCOMPLETE"):
-            with empty_run_scratch(nonempty_scratch):
-                (nonempty_scratch / "unexpected.txt").write_bytes(b"keep me\n")
-        self.assertTrue((nonempty_scratch / "unexpected.txt").exists())
-
-    def test_handle_api_failure_fails_closed_without_path_fallback(self) -> None:
-        _, workspace, report_parent, outside, run_id, orphan_name = self._fixture()
-        orphan = report_parent / orphan_name
-
-        with (
-            patch("aihumanifier.security._win_open_dir_root", side_effect=OSError("handle open denied")),
-            patch("aihumanifier.security.os.unlink") as path_unlink,
-        ):
-            with self.assertRaisesRegex(ScopeError, "CLEANUP_INCOMPLETE"):
-                recover_run_orphans(workspace, report_parent=report_parent, run_id=run_id)
-            path_unlink.assert_not_called()
-        self.assertTrue(orphan.exists())
-
-        with (
-            patch("aihumanifier.security._win_delete_handle", side_effect=OSError("delete handle failed")),
-            patch("aihumanifier.security.os.unlink") as path_unlink,
-        ):
-            with self.assertRaisesRegex(ScopeError, "CLEANUP_INCOMPLETE"):
-                recover_run_orphans(workspace, report_parent=report_parent, run_id=run_id)
-            path_unlink.assert_not_called()
-        self.assertTrue(orphan.exists())
-        self.assertTrue((outside / orphan_name).exists())
+        # CLI invocation produces explicit non-destructive JSON output cleanly
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.fspath(REPO_ROOT / "src")
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "aihumanifier", "recover", "--dir", os.fspath(ws), "--run-id", run_id],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        cli_data = json.loads(proc.stdout)
+        self.assertEqual(cli_data["status"], "MANUAL_CLEANUP_REQUIRED")
+        self.assertFalse(cli_data["automatic_deletion_performed"])
 
 
 if __name__ == "__main__":

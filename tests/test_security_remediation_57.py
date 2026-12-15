@@ -267,54 +267,24 @@ class SecurityRemediation57Tests(unittest.TestCase):
         decoy_file = decoy_parent / orphan_name
         decoy_file.write_text("do-not-delete", encoding="utf-8")
 
-        if os.name == "nt":
-            import aihumanifier.security as sec
+        report_parent.rename(old_parent)
+        make_dir_junction_or_symlink(report_parent, decoy_parent)
+        self.addCleanup(remove_dir_junction_or_symlink, report_parent)
 
-            real_win_open = sec._win_open_relative
-            swapped = False
-
-            def racing_open(parent_h, name, **kwargs):
-                nonlocal swapped
-                if not swapped and name == "reports":
-                    swapped = True
-                    report_parent.rename(old_parent)
-                    make_dir_junction_or_symlink(report_parent, decoy_parent)
-                return real_win_open(parent_h, name, **kwargs)
-
-            self.addCleanup(remove_dir_junction_or_symlink, report_parent)
-            with patch("aihumanifier.security._win_open_relative", side_effect=racing_open):
-                with self.assertRaisesRegex(ScopeError, "CLEANUP_INCOMPLETE"):
-                    recover_run_orphans(ws_dir, report_parent=report_parent, run_id=run_id)
-            remove_dir_junction_or_symlink(report_parent)
-            self.assertTrue(swapped)
-            self.assertTrue((old_parent / orphan_name).exists())
-            self.assertTrue(decoy_file.exists())
-            return
-
-        real_os_stat = os.stat
-        swapped = False
-
-        def racing_stat(path, *args, **kwargs):
-            nonlocal swapped
-            res = real_os_stat(path, *args, **kwargs)
-            is_orphan_check = (path == orphan_name and "dir_fd" in kwargs) or (
-                isinstance(path, Path) and path.name == orphan_name and path.parent == report_parent
-            )
-            if not swapped and is_orphan_check:
-                swapped = True
-                report_parent.rename(old_parent)
-                decoy_parent.rename(report_parent)
-            return res
-
-        with patch("aihumanifier.security.os.stat", side_effect=racing_stat):
-            with self.assertRaisesRegex(ScopeError, "identity changed"):
+        with (
+            patch("aihumanifier.security.os.unlink", side_effect=AssertionError("unlink must not run")),
+            patch("aihumanifier.security.os.rmdir", side_effect=AssertionError("rmdir must not run")),
+            patch("aihumanifier.security.os.listdir", side_effect=AssertionError("listdir must not run")),
+            patch("aihumanifier.security.os.scandir", side_effect=AssertionError("scandir must not run")),
+        ):
+            with self.assertRaisesRegex(ScopeError, "MANUAL_CLEANUP_REQUIRED"):
                 recover_run_orphans(ws_dir, report_parent=report_parent, run_id=run_id)
 
-        self.assertTrue(swapped)
+        remove_dir_junction_or_symlink(report_parent)
         self.assertTrue((old_parent / orphan_name).exists())
-        self.assertTrue((report_parent / orphan_name).exists())
+        self.assertTrue(decoy_file.exists())
 
-    def test_recovery_rejects_ancestry_reparse_and_recovers_abrupt_exit(self) -> None:
+    def test_recovery_rejects_ancestry_reparse_and_reports_manual_guidance_on_abrupt_exit(self) -> None:
         temporary, root, commit = make_repository({"src/a.js": "export const a = 1;\n"})
         self.addCleanup(temporary.cleanup)
         ws_dir = Path(tempfile.mkdtemp(prefix="aihumanifier-57-ws-"))
@@ -329,41 +299,32 @@ class SecurityRemediation57Tests(unittest.TestCase):
 
         run_id = "abcdef0123456789"
 
-        # 1. Junction/symlink in report_parent ancestry
+        # 1. Junction/symlink in report_parent ancestry rejected without deletions
         sym_parent = ws_dir / "sym_reports"
         make_dir_junction_or_symlink(sym_parent, outside)
         self.addCleanup(remove_dir_junction_or_symlink, sym_parent)
-        with self.assertRaisesRegex(ScopeError, "CLEANUP_INCOMPLETE"):
+        with self.assertRaisesRegex(ScopeError, "MANUAL_CLEANUP_REQUIRED"):
             recover_run_orphans(ws_dir, report_parent=sym_parent, run_id=run_id)
         remove_dir_junction_or_symlink(sym_parent)
 
-        # 2. POSIX group-writable check when supported; hardlink check everywhere
-        if hasattr(os, "geteuid"):
-            bad_mode_orphan = ws_dir / f".aihumanifier-{run_id}-group.tmp"
-            bad_mode_orphan.write_text("group", encoding="utf-8")
-            os.chmod(bad_mode_orphan, 0o640)
-            with self.assertRaisesRegex(ScopeError, "CLEANUP_INCOMPLETE"):
-                recover_run_orphans(ws_dir, report_parent=ws_dir, run_id=run_id)
-            self.assertTrue(bad_mode_orphan.exists())
-            bad_mode_orphan.unlink()
-
-        # 3. Junction/symlink scratch rejected
+        # 2. Junction/symlink scratch rejected
         sym_scratch = ws_dir / "sym_scratch"
         make_dir_junction_or_symlink(sym_scratch, outside)
         self.addCleanup(remove_dir_junction_or_symlink, sym_scratch)
-        with self.assertRaisesRegex(ScopeError, "CLEANUP_INCOMPLETE"):
+        with self.assertRaisesRegex(ScopeError, "MANUAL_CLEANUP_REQUIRED"):
             recover_run_orphans(ws_dir, report_parent=ws_dir, run_id=run_id, scratch_path=sym_scratch)
         self.assertTrue(sym_scratch.exists() or sym_scratch.is_symlink())
         remove_dir_junction_or_symlink(sym_scratch)
 
-        # 4. Abrupt child exit during write_report_file + clean recovery
+        # 3. Abrupt child exit during write_report_file overwrite + non-destructive recover guidance
         report_path = ws_dir / "report.json"
+        report_path.write_text("{}\n", encoding="utf-8")
         child_run_id = build_audit_scope(root, commit).scope_id[:16]
         child_code = (
             "import os; from pathlib import Path; "
             "import aihumanifier.reporting as r; "
-            "r.os.link = lambda s, d: os._exit(137); "
-            f"r.write_report_file(Path({repr(os.fspath(report_path))}), b'{{}}\\n', run_id={repr(child_run_id)})"
+            "r.os.replace = lambda s, d: os._exit(137); "
+            f"r.write_report_file(Path({repr(os.fspath(report_path))}), b'{{}}\\n', overwrite=True, run_id={repr(child_run_id)})"
         )
         env = dict(os.environ)
         env["PYTHONPATH"] = os.fspath(REPO_ROOT / "src")
@@ -372,7 +333,11 @@ class SecurityRemediation57Tests(unittest.TestCase):
 
         rec = _run_cli("recover", "--dir", os.fspath(ws_dir), "--run-id", child_run_id)
         self.assertEqual(rec.returncode, 0, msg=rec.stderr)
-        self.assertEqual(json.loads(rec.stdout)["status"], "CLEAN")
+        payload = json.loads(rec.stdout)
+        self.assertEqual(payload["status"], "MANUAL_CLEANUP_REQUIRED")
+        self.assertFalse(payload["automatic_deletion_performed"])
+        orphans = [p for p in ws_dir.iterdir() if p.name.startswith(f".aihumanifier-{child_run_id}-")]
+        self.assertEqual(len(orphans), 1)
 
 
 if __name__ == "__main__":

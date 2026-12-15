@@ -21,6 +21,7 @@ from .inventory import inventory_git, resolve_head_commit
 from .reporting import load_json_file, render_markdown, to_json_bytes, validate_report_document, write_report_file
 from .security import (
     AUDIT_TIMEOUT_SECONDS,
+    _any_reparse_component,
     audit_wall_guard,
     check_deadline,
     is_reparse_or_symlink,
@@ -173,10 +174,13 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--format", choices=("json", "markdown"), default="markdown")
     report.add_argument("--output")
     report.add_argument("--overwrite", action="store_true")
-    recover = commands.add_parser("recover", help="recover run-owned orphan temp files and empty scratch")
-    recover.add_argument("--dir", required=True, help="workspace directory containing run-owned orphan temp files")
+    recover = commands.add_parser(
+        "recover",
+        help="display non-destructive manual cleanup guidance for abandoned run files",
+    )
+    recover.add_argument("--dir", required=True, help="workspace directory for manual cleanup guidance")
     recover.add_argument("--run-id", required=True, help="16-64 character lowercase hex run identifier")
-    recover.add_argument("--scratch", help="optional empty run-owned scratch directory inside --dir")
+    recover.add_argument("--scratch", help="optional scratch directory path inside --dir for guidance")
     return parser
 
 
@@ -204,19 +208,16 @@ def _run(args: argparse.Namespace, deadline: float | None = None) -> int:
 
     if args.command == "recover":
         raw_dir = Path(args.dir).expanduser()
-        if is_reparse_or_symlink(raw_dir):
-            raise InputError("recovery directory cannot be a symbolic link or reparse point")
-        workspace = raw_dir.resolve(strict=True)
+        dir_abs = Path(os.path.abspath(os.fspath(raw_dir)))
+        if is_reparse_or_symlink(raw_dir) or _any_reparse_component(dir_abs):
+            raise InputError("recovery directory cannot be or traverse a symbolic link or reparse point")
         scratch_path: Path | None = None
         if args.scratch is not None:
             raw_scratch = Path(args.scratch).expanduser()
-            if is_reparse_or_symlink(raw_scratch):
-                scratch_path = raw_scratch
-            else:
-                scratch_path = raw_scratch.resolve(strict=False)
+            scratch_path = Path(os.path.abspath(os.fspath(raw_scratch)))
         summary = recover_run_orphans(
-            workspace,
-            report_parent=workspace,
+            dir_abs,
+            report_parent=dir_abs,
             run_id=args.run_id,
             scratch_path=scratch_path,
         )
