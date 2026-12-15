@@ -42,3 +42,10 @@ Install the local package once into your Python 3.12+ environment (and add its `
 - `JS-FILE-SIZE-001` (`lexical_structural`): file exceeds 500 lines.
 - `JS-NAMING-001`, `JS-DOCUMENTATION-001`, `JS-IDIOM-001`, `JS-CONVENTION-001` remain deferred.
 - `lexical_fallback`, `partial_parse`, `timeout`, `depth_limit`, or `node_limit` means AST findings were not produced for that file.
+
+
+## P14 Unified Review (`--schema-version 0.2`)
+
+- Use `--schema-version 0.2` on `audit`, `analyze`, `critique`, or `refine` to emit UCQT/UCQI unified reports with root-cause correlation and non-mutating proposals (`execution_authorized: false`).
+- Pass optional local contextual packets with `--contextual-input <path|->` and `--trust-policy verified_only|attested_review` (default `verified_only`).
+- Compare two validated v0.2 reports under fixed paired baseline exposure with `aihumanifier compare-audit <baseline.json> <candidate.json>`.

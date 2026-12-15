@@ -880,9 +880,26 @@ def validate_report_document(
         "refinement_plan",
         "validation_summary",
         "comparison_report",
+        "unified_audit_report",
+        "audit_comparison",
     ),
+    imported: bool = False,
 ) -> dict[str, Any]:
     """Enforce closed report schemas and source-bearing text rejection at report boundaries."""
+    if isinstance(data, dict) and data.get("schema_version") == "0.2":
+        from .reporting_v02 import _scan_strings_safe, validate_v02_report
+
+        kind_v02 = data.get("kind")
+        if kind_v02 == "unified_audit_report":
+            if "unified_audit_report" not in allowed_kinds and "analysis_report" not in allowed_kinds:
+                raise ScopeError("report document kind 'unified_audit_report' is not permitted here")
+            return validate_v02_report(data, imported=imported)
+        if kind_v02 == "audit_comparison":
+            if "audit_comparison" not in allowed_kinds:
+                raise ScopeError("report document kind 'audit_comparison' is not permitted here")
+            _scan_strings_safe(data, "audit_comparison")
+            return data
+        raise ScopeError("unsupported v0.2 report kind")
     sanitized = sanitize_report_data(data)
     if not isinstance(sanitized, dict):
         raise ScopeError("report document must be a JSON object")
@@ -928,8 +945,12 @@ def _code_token(value: object) -> str:
     return re.sub(r"[`<>|&\"'\\\[\]\(\)!*~#:]", "", text)
 
 
-def render_markdown(report: AnalysisReport | dict[str, Any]) -> str:
+def render_markdown(report: AnalysisReport | dict[str, Any], *, imported: bool = False) -> str:
     raw = report.to_dict() if isinstance(report, AnalysisReport) else report
+    if isinstance(raw, dict) and raw.get("schema_version") == "0.2":
+        from .reporting_v02 import render_v02_markdown
+
+        return render_v02_markdown(raw, imported=imported)
     data = validate_report_document(raw, allowed_kinds=("analysis_report",))
     source = data.get("source", {})
     inventory = data.get("inventory", {})

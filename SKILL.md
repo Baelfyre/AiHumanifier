@@ -30,3 +30,10 @@ aihumanifier recover --dir <workspace> --run-id <hex-id> [--scratch <path>]
 ```
 
 Run `aihumanifier --help` and `aihumanifier <command> --help` for full options. Dependencies are pinned in `pyproject.toml` and `uv.lock`.
+
+
+## P14 Unified Review (`--schema-version 0.2`)
+
+- Use `--schema-version 0.2` on `audit`, `analyze`, `critique`, or `refine` to emit UCQT/UCQI unified reports with root-cause correlation and non-mutating proposals (`execution_authorized: false`).
+- Pass optional local contextual packets with `--contextual-input <path|->` and `--trust-policy verified_only|attested_review` (default `verified_only`).
+- Compare two validated v0.2 reports under fixed paired baseline exposure with `aihumanifier compare-audit <baseline.json> <candidate.json>`.

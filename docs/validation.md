@@ -34,3 +34,12 @@ The synthetic offline suite verifies:
 ## Note on prior Docker/MCP validation
 
 Previous Linux Docker container confinement instructions (`sha256:56b500...`) and MCP handshake suites have been superseded by native execution in Task 85; historical Docker qualification records remain archived in the external evidence store only and are not required for active development.
+
+
+## P14 Unified Review Suite (`tests/test_p14_*.py`)
+
+In addition to the 79 baseline regression tests, the P14 suite verifies:
+- `test_p14_scoring_and_rubric.py`: Exhaustive/disjoint 14-to-8 taxonomy mapping (`A02`), all 11 exact rational numeric vectors `S01` to `S11`, monotonicity without hard saturation, pre-rounding band evaluation, small-file 0.5 KLOC floor, unknown/empty exposure null scores (`A03`), and paired fixed-exposure deltas `P01` and `P02`.
+- `test_p14_lfs_and_security.py`: Narrow `lfs.repositoryformatversion = 0` singleton allowlisting, rejection of unsupported/duplicate/filter/hook LFS config, bounded LFS v1 pointer vs malformed pointer vs JS near-match classification (`A10`), and v0.2 exact-rational semantic recomputation rejecting forged totals, `execution_authorized: true`, and secret canaries (`A07`).
+- `test_p14_unified_pipeline.py`: Co-located independent defect correlation (`A04`), partial-parse coverage reduction (`A05`), closed v0.2 contextual packet validation and `verified_only` vs `attested_review` trust policies (`A06`), `compare-audit` semantic matching across line shifts/padding and `NONCOMPARABLE`/`unverified` lost-coverage handling (`A08`, `A09`, `P03`), purposeful exception fixtures (`A11`), grouped non-mutating proposals with ASBE bounded dependency impact (`A12`), and CLI end-to-end flows.
+- `test_p14_calibration_corpus.py`: Independently labeled positive/negative corpus across active deterministic rules with exact confusion counts, precision, recall, Wilson 95% intervals, zero critical false positives, and repeatability (`A15`).

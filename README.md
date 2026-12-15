@@ -46,3 +46,18 @@ All reporting commands emit bounded, sanitized UTF-8 JSON or Markdown to stdout 
 - **Network & IDE context**: AiHumanifier adds no network upload or external inference service; model-hosted IDE environments may transmit conversation context under their own policies.
 - **Resource bounds**: 1 MiB per source file, 20 MiB cumulative source read budget, 4 MiB report limit, bounded Git child subprocess limits, 300 s cooperative audit timeout (`ITIMER_REAL` additionally on POSIX main thread), and best-effort 512 MiB in-process RSS checking (hard OS cgroup memory/swap limits are not enforced on Windows).
 - **License & governance**: MIT License ([`LICENSE`](LICENSE)). See [`docs/third-party-notices.md`](docs/third-party-notices.md), [`docs/security-and-privacy.md`](docs/security-and-privacy.md), [`docs/validation.md`](docs/validation.md), and [`docs/governance-review-status.md`](docs/governance-review-status.md).
+
+
+## P14 Unified Review Engine (`--schema-version 0.2`)
+
+Schema version `0.2` adds the Unified Code Quality Taxonomy (UCQT, 14 families mapped to 8 dimensions), the smooth rational Unified Code Quality Index (`UCQI-1.0-draft`, exact rational arithmetic serialized to 6 decimal places with `ROUND_HALF_EVEN`), root-cause finding correlation, optional local contextual packet ingestion (`--contextual-input`, default `--trust-policy verified_only` or optional `attested_review`), grouped non-mutating revision proposals (`execution_authorized: false`), narrow Git LFS compatibility (`lfs.repositoryformatversion = 0` singleton plus bounded v1 pointer detection), and fixed paired-exposure comparison (`compare-audit`).
+
+```bash
+aihumanifier audit --root /path/to/repo --schema-version 0.2 --asbe
+aihumanifier critique --root /path/to/repo --schema-version 0.2
+aihumanifier audit --root /path/to/repo --schema-version 0.2 --contextual-input packet.json --trust-policy verified_only
+aihumanifier compare-audit baseline-v02.json candidate-v02.json
+aihumanifier report unified-v02.json --format markdown
+```
+
+Legacy schema `0.1` remains the default for backward compatibility.

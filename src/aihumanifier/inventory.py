@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import signal
 import stat
@@ -233,6 +234,7 @@ _SINGLETON_CONFIG_VALUES = {
     "core.protectntfs": {"true", "false"},
     "core.precomposeunicode": {"true", "false"},
     "extensions.objectformat": {"sha1", "sha256"},
+    "lfs.repositoryformatversion": {"0"},
 }
 _SAFE_USER_CONFIG_KEYS = frozenset({"user.name", "user.email", "init.defaultbranch"})
 _FORBIDDEN_CONFIG_EXACT = frozenset(
@@ -390,6 +392,52 @@ def _sample_key(commit: str, path: str) -> bytes:
     return hashlib.sha256(f"{commit}\0{path}".encode("utf-8")).digest()
 
 
+_LFS_VERSION_LINE = "version https://git-lfs.github.com/spec/v1"
+_LFS_OID_RE = re.compile(r"^oid sha256:[0-9a-f]{64}$")
+_LFS_SIZE_RE = re.compile(r"^size (0|[1-9][0-9]*)$")
+_LFS_EXT_RE = re.compile(r"^ext-[0-9]+-[A-Za-z0-9._-]+ [^\x00-\x1f]+$")
+_MAX_LFS_POINTER_BYTES = 1024
+
+
+def classify_lfs_pointer(blob: bytes) -> str | None:
+    """Classify a bounded Git LFS v1 pointer or malformed pointer-like blob.
+
+    Returns 'lfs_pointer', 'malformed_lfs_pointer', or None for normal source.
+    """
+    prefix = _LFS_VERSION_LINE.encode("ascii")
+    if not (blob == prefix or blob.startswith(prefix + b"\n") or blob.startswith(prefix + b"\r\n")):
+        return None
+    if len(blob) > _MAX_LFS_POINTER_BYTES:
+        return "malformed_lfs_pointer"
+    try:
+        decoded = blob.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return "malformed_lfs_pointer"
+    lines = [line.rstrip("\r") for line in decoded.split("\n")]
+    while lines and lines[-1] == "":
+        lines.pop()
+    if not lines or lines[0] != _LFS_VERSION_LINE:
+        return "malformed_lfs_pointer"
+    saw_oid = False
+    saw_size = False
+    for line in lines[1:]:
+        if _LFS_OID_RE.match(line):
+            if saw_oid:
+                return "malformed_lfs_pointer"
+            saw_oid = True
+        elif _LFS_SIZE_RE.match(line):
+            if saw_size:
+                return "malformed_lfs_pointer"
+            saw_size = True
+        elif _LFS_EXT_RE.match(line):
+            continue
+        else:
+            return "malformed_lfs_pointer"
+    if saw_oid and saw_size:
+        return "lfs_pointer"
+    return "malformed_lfs_pointer"
+
+
 def inventory_git(
     repository: str | os.PathLike[str],
     commit_id: str,
@@ -533,6 +581,10 @@ def inventory_git(
             continue
         if has_secret_indicator(blob):
             skipped["secret_indicator"] += 1
+            continue
+        lfs_kind = classify_lfs_pointer(blob)
+        if lfs_kind is not None:
+            skipped[lfs_kind] += 1
             continue
         if len(blob) > 10_000 and b"\n" not in blob and b"\r" not in blob:
             skipped["minified_or_generated"] += 1
