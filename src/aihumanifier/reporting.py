@@ -1,5 +1,5 @@
 # @codebase_provenance_JEO
-"""Safe JSON/Markdown rendering without source text or implicit overwrite."""
+"""Safe stdout-only JSON/Markdown rendering without source text."""
 
 from __future__ import annotations
 
@@ -8,14 +8,16 @@ import json
 import math
 import os
 import re
-import tempfile
-import time
 from pathlib import Path
 from typing import Any
 
 from .contracts import AnalysisReport
 from .errors import InputError, ScopeError
-from .security import CLEANUP_TIMEOUT_SECONDS, check_deadline, has_secret_indicator, safe_repo_path
+from .security import (
+    has_secret_indicator,
+    is_reparse_or_symlink,
+    safe_repo_path,
+)
 
 MAX_REPORT_BYTES = 4 * 1_048_576
 MAX_FREE_TEXT_CHARS = 1024
@@ -39,7 +41,6 @@ _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _KEY_CANONICAL_RE = re.compile(r"[^a-z0-9]+")
 _HEX_COMMIT_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 _HEX_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_RUN_ID_RE = re.compile(r"^[0-9a-f]{16,64}$")
 _SOURCE_BEARING_PATTERNS = (
     re.compile(r"```"),
     re.compile(r"\bfunction\s*\*?\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\([^)]*\)\s*\{"),
@@ -991,55 +992,6 @@ def render_markdown(report: AnalysisReport | dict[str, Any]) -> str:
     return rendered
 
 
-def write_report_file(
-    path: str | os.PathLike[str],
-    content: bytes,
-    *,
-    overwrite: bool = False,
-    run_id: str | None = None,
-) -> Path:
-    """Atomically create a report; replacement requires an explicit flag."""
-    if run_id is not None and (not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id)):
-        raise InputError("run_id must be a lowercase 16-64 character hex identifier")
-    raw_destination = Path(path).expanduser()
-    if raw_destination.is_symlink():
-        raise InputError("report destination cannot be a symbolic link")
-    destination = raw_destination.resolve(strict=False)
-    if any(part.lower() == ".git" for part in destination.parts):
-        raise ScopeError("reports cannot be written inside .git metadata")
-    if destination.exists() and not overwrite:
-        raise InputError("report destination exists; pass --overwrite to replace it")
-    parent = destination.parent
-    if not parent.is_dir():
-        raise InputError("report parent directory does not exist")
-    if len(content) > MAX_REPORT_BYTES:
-        raise ScopeError(f"report exceeds the {MAX_REPORT_BYTES}-byte output limit")
-
-    prefix = f".aihumanifier-{run_id}-" if run_id is not None else ".aihumanifier-"
-    handle, temporary_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=parent)
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if overwrite:
-            os.replace(temporary, destination)
-        else:
-            os.link(temporary, destination)
-            temporary.unlink()
-    except FileExistsError as exc:
-        raise InputError("report destination exists; pass --overwrite to replace it") from exc
-    except OSError as exc:
-        raise InputError("report could not be written atomically") from exc
-    finally:
-        cleanup_deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
-        if temporary.exists() or temporary.is_symlink():
-            check_deadline(cleanup_deadline, label="scratch cleanup")
-            temporary.unlink(missing_ok=True)
-    return destination
-
-
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for key, value in pairs:
@@ -1141,7 +1093,10 @@ def parse_strict_json_object(
 
 
 def load_json_file(path: str | os.PathLike[str], *, max_bytes: int = MAX_REPORT_BYTES) -> dict[str, Any]:
-    candidate = Path(path).expanduser().resolve(strict=True)
+    raw_path = Path(path).expanduser()
+    if is_reparse_or_symlink(raw_path):
+        raise InputError("input cannot be a symbolic link or reparse point")
+    candidate = raw_path.resolve(strict=True)
     if not candidate.is_file():
         raise InputError("input must be a regular JSON file")
     if candidate.stat().st_size > max_bytes:

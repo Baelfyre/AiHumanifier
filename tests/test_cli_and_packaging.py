@@ -11,7 +11,7 @@ import tomllib
 import unittest
 from pathlib import Path
 
-from tests.helpers import git_status, make_repository, make_request
+from tests.helpers import git_status, make_repository
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -20,11 +20,12 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = os.fspath(REPO_ROOT / "src")
     return subprocess.run(
-        [sys.executable, "-m", "aihumanifier", *args],
+        [sys.executable, "-B", "-m", "aihumanifier", *args],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
 
@@ -40,77 +41,87 @@ class CliAndPackagingTests(unittest.TestCase):
             ("validate", "--help"),
             ("compare", "--help"),
             ("report", "--help"),
+            ("recover", "--help"),
         ):
             proc = _run_cli(*help_args)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertNotIn("--output", proc.stdout)
+            self.assertNotIn("--overwrite", proc.stdout)
 
-        temporary, root, commit = make_repository({
-            "src/sample.js": "function samplePrivateMarker(x) { return x ? x : 0; }\n",
-        })
+        temporary, root, commit = make_repository(
+            {"src/sample.js": "function samplePrivateMarker(x) { return x ? x : 0; }\n"}
+        )
         self.addCleanup(temporary.cleanup)
         out_dir = tempfile.TemporaryDirectory(prefix="aihumanifier-cli-out-")
         self.addCleanup(out_dir.cleanup)
         before = git_status(root)
 
-        audit_request = Path(out_dir.name) / "request.json"
+        # Reject moving refs passed to --commit
+        for bad_ref in ("main", "HEAD"):
+            bad_ref_proc = _run_cli("audit", "--root", os.fspath(root), "--commit", bad_ref)
+            self.assertNotEqual(bad_ref_proc.returncode, 0)
+            self.assertEqual(bad_ref_proc.stdout, "")
+
+        # Reject legacy --output / --overwrite fail-closed before filesystem writes
+        legacy_out = Path(out_dir.name) / "legacy-report.json"
+        for legacy_flags in (
+            ("--output", os.fspath(root / "report.json")),
+            ("--output", os.fspath(legacy_out)),
+            ("--overwrite",),
+        ):
+            legacy_proc = _run_cli(
+                "audit",
+                "--root",
+                os.fspath(root),
+                "--commit",
+                commit,
+                *legacy_flags,
+            )
+            self.assertEqual(legacy_proc.returncode, 2)
+            self.assertEqual(legacy_proc.stdout, "")
+            self.assertIn("stdout only", legacy_proc.stderr.lower())
+        self.assertFalse(legacy_out.exists())
+
+        # Stdout-only audit mode omits filesystem writes and resolves HEAD when --commit omitted
+        stdout_proc = _run_cli("audit", "--root", os.fspath(root), "--asbe")
+        self.assertEqual(stdout_proc.returncode, 0, msg=stdout_proc.stderr)
+        stdout_payload = json.loads(stdout_proc.stdout)
+        self.assertEqual(stdout_payload["source"]["commit"], commit)
+        self.assertTrue(stdout_payload["asbe"]["enabled"])
+        self.assertTrue(stdout_payload["asbe"]["coverage_verified_all"])
+        self.assertEqual(stdout_payload["asbe"]["token_count_summary"]["count_kind"], "estimated")
+        self.assertNotIn("samplePrivateMarker", stdout_proc.stdout)
+
+        # Render markdown from user-saved report input on stdout
         out_json = Path(out_dir.name) / "audit-asbe.json"
-        audit_request.write_text(json.dumps(make_request(root, commit, report=out_json)), encoding="utf-8")
-        # Reject output inside analyzed repository despite valid request
-        inside_proc = _run_cli(
-            "audit",
-            "--root",
-            os.fspath(root),
-            "--commit",
-            commit,
-            "--request",
-            os.fspath(audit_request),
-            "--allowed-root",
-            os.fspath(root),
-            "--output",
-            os.fspath(root / "report.json"),
-        )
-        self.assertNotEqual(inside_proc.returncode, 0)
-
-        # Audit + ASBE written outside repository
-        audit_proc = _run_cli(
-            "audit",
-            "--root",
-            os.fspath(root),
-            "--commit",
-            commit,
-            "--allowed-root",
-            os.fspath(root),
-            "--request",
-            os.fspath(audit_request),
-            "--asbe",
-            "--output",
-            os.fspath(out_json),
-        )
-        self.assertEqual(audit_proc.returncode, 0, msg=audit_proc.stderr)
-        payload = json.loads(out_json.read_text(encoding="utf-8"))
-        self.assertEqual(payload["source"]["commit"], commit)
-        self.assertTrue(payload["asbe"]["enabled"])
-        self.assertTrue(payload["asbe"]["coverage_verified_all"])
-        self.assertEqual(payload["asbe"]["token_count_summary"]["count_kind"], "estimated")
-        self.assertNotIn("samplePrivateMarker", out_json.read_text(encoding="utf-8"))
-
-        # Render markdown from saved report
+        out_json.write_text(stdout_proc.stdout, encoding="utf-8")
         report_proc = _run_cli("report", os.fspath(out_json), "--format", "markdown")
         self.assertEqual(report_proc.returncode, 0, msg=report_proc.stderr)
         self.assertIn("## ASBE summary", report_proc.stdout)
 
-        # Refine command produces detector-independent proposals and leaves repo untouched
-        refine_out = Path(out_dir.name) / "refine.json"
-        audit_request.write_text(json.dumps(make_request(root, commit, report=refine_out)), encoding="utf-8")
-        refine_proc = _run_cli("refine", "--root", os.fspath(root), "--commit", commit, "--request", os.fspath(audit_request), "--allowed-root", os.fspath(root))
+        # Critique command produces Markdown directly to stdout without writes
+        critique_proc = _run_cli("critique", "--root", os.fspath(root))
+        self.assertEqual(critique_proc.returncode, 0, msg=critique_proc.stderr)
+        self.assertIn("# AiHumanifier analysis report", critique_proc.stdout)
+
+        # Refine command produces detector-independent proposals to stdout and leaves repo untouched
+        refine_proc = _run_cli(
+            "refine",
+            "--root",
+            os.fspath(root),
+            "--commit",
+            commit,
+            "--allowed-root",
+            os.fspath(root),
+        )
         self.assertEqual(refine_proc.returncode, 0, msg=refine_proc.stderr)
-        plan = json.loads(refine_out.read_text(encoding="utf-8"))
-        self.assertNotIn("detector_feedback_used", refine_proc.stdout)
+        plan = json.loads(refine_proc.stdout)
         self.assertFalse(plan["detector_feedback_used"])
         self.assertFalse(plan["automatic_source_mutation"])
         self.assertEqual(before, git_status(root))
+        self.assertEqual([p.name for p in Path(out_dir.name).iterdir()], ["audit-asbe.json"])
 
-    def test_plugin_packaging_license_and_notices(self) -> None:
+    def test_plugin_packaging_license_and_notices_without_mcp(self) -> None:
         plugin_path = REPO_ROOT / ".codex-plugin" / "plugin.json"
         self.assertTrue(plugin_path.is_file())
         manifest = json.loads(plugin_path.read_text(encoding="utf-8"))
@@ -123,6 +134,8 @@ class CliAndPackagingTests(unittest.TestCase):
         self.assertTrue(skill_md.is_file())
         skill_text = skill_md.read_text(encoding="utf-8")
         self.assertTrue(skill_text.startswith("---\nname: aihumanifier\n"))
+        self.assertNotIn("--request", skill_text)
+        self.assertNotIn("aihumanifier-mcp", skill_text)
 
         root_skill = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("skills/aihumanifier/SKILL.md", root_skill)
@@ -135,8 +148,14 @@ class CliAndPackagingTests(unittest.TestCase):
         self.assertIn("pathspec", notices_text)
         self.assertIn("MIT License", notices_text)
 
+        self.assertFalse((REPO_ROOT / "src" / "aihumanifier" / "mcp_server.py").exists())
+        self.assertFalse((REPO_ROOT / "examples" / "mcp-config.json").exists())
+        self.assertFalse((REPO_ROOT / "tests" / "test_mcp.py").exists())
+
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(pyproject["project"]["license"]["file"], "LICENSE")
+        self.assertNotIn("mcp", pyproject["project"].get("optional-dependencies", {}))
+        self.assertNotIn("aihumanifier-mcp", pyproject["project"].get("scripts", {}))
         sdist_include = pyproject["tool"]["hatch"]["build"]["targets"]["sdist"]["include"]
         for expected in (".codex-plugin", "skills", "LICENSE"):
             self.assertIn(expected, sdist_include)

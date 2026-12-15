@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
@@ -13,7 +12,6 @@ from pathlib import Path
 
 from aihumanifier.analyzer import analyze_inventory
 from aihumanifier.errors import InputError, ScopeError
-from aihumanifier.mcp_server import MAX_MCP_INPUT_BYTES, _json_size
 from aihumanifier.reporting import (
     load_json_file,
     parse_strict_json_object,
@@ -30,11 +28,12 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = os.fspath(REPO_ROOT / "src") + os.pathsep + os.fspath(REPO_ROOT)
     return subprocess.run(
-        [sys.executable, "-m", "aihumanifier", *args],
+        [sys.executable, "-B", "-m", "aihumanifier", *args],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
 
@@ -44,21 +43,18 @@ class SecurityRemediation65Tests(unittest.TestCase):
         max_digits = sys.get_int_max_str_digits()
         self.assertGreaterEqual(max_digits, 4300)
 
-        # Positive and negative 4300-digit integers accepted by parser and sanitizer
         for sign in ("", "-"):
             ok_raw = f'{{"n": {sign}{"9" * max_digits}}}'
             parsed = parse_strict_json_object(ok_raw)
             sanitized = sanitize_report_data(parsed)
             self.assertEqual(sanitized["n"], parsed["n"])
 
-        # 4301 and 5000-digit positive/negative integers rejected with controlled InputError
         for digits in (max_digits + 1, 5000):
             for sign in ("", "-"):
                 bad_raw = f'{{"n": {sign}{"9" * digits}}}'
                 with self.assertRaises(InputError):
                     parse_strict_json_object(bad_raw)
 
-                # Nested object and array placements
                 for nested in (
                     f'{{"outer": {{"inner": {sign}{"9" * digits}}}}}',
                     f'{{"items": [1, {sign}{"9" * digits}]}}',
@@ -74,8 +70,6 @@ class SecurityRemediation65Tests(unittest.TestCase):
                 to_json_bytes({"n": big})
             with self.assertRaisesRegex(ScopeError, "oversized integer"):
                 render_markdown({"n": big})
-            with self.assertRaisesRegex(ScopeError, "invalid value"):
-                _json_size({"n": big})
 
     def test_cli_report_oversized_integers_controlled_no_traceback_or_output(self) -> None:
         max_digits = sys.get_int_max_str_digits()
@@ -90,33 +84,29 @@ class SecurityRemediation65Tests(unittest.TestCase):
                         load_json_file(in_path)
 
                     for fmt in ("json", "markdown"):
-                        out_path = Path(tmp) / f"out_{digits}.{fmt}"
                         proc = _run_cli(
                             "report",
                             os.fspath(in_path),
                             "--format",
                             fmt,
-                            "--output",
-                            os.fspath(out_path),
                         )
                         self.assertEqual(proc.returncode, 2)
                         self.assertEqual(proc.stdout, "")
                         self.assertNotIn("Traceback", proc.stderr)
                         self.assertNotIn("ValueError", proc.stderr)
-                        self.assertFalse(out_path.exists())
+                        self.assertEqual([p.name for p in Path(tmp).iterdir()], [f"int_{digits}.json"])
 
-    def test_shared_mcp_path_and_explicit_errors_preserved(self) -> None:
+    def test_strict_parser_explicit_errors_preserved(self) -> None:
         max_digits = sys.get_int_max_str_digits()
         with self.assertRaises(InputError):
-            parse_strict_json_object(f'{{"n": {"9" * (max_digits + 1)}}}', max_bytes=MAX_MCP_INPUT_BYTES)
+            parse_strict_json_object(f'{{"n": {"9" * (max_digits + 1)}}}')
 
-        # Explicit application errors from hooks remain preserved
         with self.assertRaisesRegex(InputError, "duplicate object keys"):
-            parse_strict_json_object('{"a": 1, "a": 2}', max_bytes=MAX_MCP_INPUT_BYTES)
+            parse_strict_json_object('{"a": 1, "a": 2}')
         with self.assertRaisesRegex(InputError, "unsupported constant"):
-            parse_strict_json_object('{"a": NaN}', max_bytes=MAX_MCP_INPUT_BYTES)
+            parse_strict_json_object('{"a": NaN}')
         with self.assertRaisesRegex(InputError, "surrogate"):
-            parse_strict_json_object('{"a": "\\uD800"}', max_bytes=MAX_MCP_INPUT_BYTES)
+            parse_strict_json_object('{"a": "\\uD800"}')
 
     def test_valid_integers_and_existing_reports_compatible(self) -> None:
         temporary, root, commit = make_repository({
@@ -132,7 +122,6 @@ class SecurityRemediation65Tests(unittest.TestCase):
             loaded = load_json_file(p)
             self.assertEqual(loaded["schema_version"], "0.1")
             self.assertIn("# AiHumanifier analysis report", render_markdown(loaded))
-            self.assertGreater(_json_size(loaded), 0)
 
 
 if __name__ == "__main__":

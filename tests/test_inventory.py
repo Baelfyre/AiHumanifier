@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from aihumanifier.errors import InputError
-from aihumanifier.inventory import inventory_git
+from aihumanifier.inventory import inventory_git, resolve_head_commit
 from tests.helpers import authorized_inventory, git_status, make_repository
 
 
@@ -68,8 +68,11 @@ class InventoryTests(unittest.TestCase):
     def test_binary_paths_and_invalid_ref_are_safe(self) -> None:
         temporary, root, commit = make_repository({"src/app.js": "export const x = 1;\n"})
         self.addCleanup(temporary.cleanup)
+        self.assertEqual(resolve_head_commit(root, allowed_roots=[root]), commit)
         with self.assertRaises(InputError):
             inventory_git(root, "--help")
+        with self.assertRaises(InputError):
+            inventory_git(root, "main")
         with self.assertRaises(InputError):
             authorized_inventory(root, "f" * 40)
 

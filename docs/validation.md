@@ -1,62 +1,36 @@
 # Validation contract
 
-The CLI does not execute commands from a repository or a validation manifest. It summarizes evidence that a trusted host has already collected and binds that evidence to a full candidate commit ID.
+AiHumanifier runs natively under Python 3.12+ on Windows and POSIX without Docker containers, MCP servers, or secondary Codex orchestration. The `validate` command reports test results already executed by a user or host toolchain and never executes commands read from a manifest or repository.
 
-## Candidate checks
+## Native test suite
 
-### Supported runtime: Qualified offline Linux Docker container
-
-Windows is the host environment for candidate storage, manifest hash verification, and container invocation. Native Windows execution of `audit`, `analyze`, `critique`, `refine`, `recover`, or `inventory_git` is not supported and fails closed (because inventory requires Linux cgroup v2 memory/swap enforcement, POSIX UID/mode checks, `SIGALRM` wall-guard timers, and `/usr/bin/git`).
-
-All audit and synthetic regression checks must run inside a disposable container instantiated from the qualified offline Linux Docker image (`sha256:56b5006da7a63d8add716fc0ec97a016a6486d5308b57c4263628a879a841b55`, `linux/amd64`) and removed after the run (`--rm` or explicit removal).
-
-Mandatory host-enforced container confinement flags:
-- `--network none` (disable all network interfaces)
-- `--read-only` (read-only container root filesystem)
-- `-v <candidate>:/candidate:ro` (read-only candidate mount)
-- `--user 10001:10001` (unprivileged non-root UID/GID)
-- `--memory 536870912` (`512m` hard memory limit)
-- `--memory-swap 536870912` (`512m`, zero swap)
-- `--cap-drop ALL` (drop all Linux capabilities)
-- `--security-opt no-new-privileges:true` (prevent privilege escalation)
-- `--cpus 2` (CPU quota)
-- `--pids-limit 64` (process/thread limit)
-- `--tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m` (disposable, bounded, non-suid/non-dev/non-exec tmpfs)
-
-Reconciliation with in-process enforcement:
-- `require_qualified_memory_boundary()` verifies Linux cgroup v2 `memory.max <= 536870912` and `memory.swap.max == 0`.
-- `validate_repository_ownership()` and `recover_run_orphans()` verify POSIX `geteuid()` ownership, `0700` directory modes, and directory-descriptor-relative traversal.
-- `audit_wall_guard()` enforces the 300 s `SIGALRM` wall timer, and `inventory_git()` invokes `/usr/bin/git` with hooks/`core.fsmonitor` disabled.
-- Network isolation, read-only root/candidate mounts, capability dropping, `no-new-privileges`, CPU quota, PIDs limit, and disposable `tmpfs` are enforced by the host Docker runtime and must be verified via `docker inspect` / live runtime probes.
-
-```bash
-docker run --rm \
-  --network none --read-only \
-  -v <candidate>:/candidate:ro \
-  --user 10001:10001 \
-  --memory 536870912 --memory-swap 536870912 \
-  --cap-drop ALL --security-opt no-new-privileges:true \
-  --cpus 2 --pids-limit 64 \
-  --tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m \
-  -e PYTHONPATH=/candidate/src:/candidate:/opt/aihumanifier-parser \
-  sha256:56b5006da7a63d8add716fc0ec97a016a6486d5308b57c4263628a879a841b55 \
-  python3 -m unittest discover -s /candidate/tests -t /candidate -v
-PYTHONPATH=/candidate/src python3 -m aihumanifier --help
-PYTHONPATH=/candidate/src python3 -m aihumanifier audit --help
-PYTHONPATH=/candidate/src python3 -m aihumanifier analyze --help
-PYTHONPATH=/candidate/src python3 -m aihumanifier refine --help
-PYTHONPATH=/candidate/src python3 -m aihumanifier recover --help
-```
-
-### Windows host pre/post integrity check
+Run the complete synthetic regression suite natively from the repository root:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\pyproject.toml
+D:\Dev\AiHumanifier\.venv\Scripts\python.exe -B -m unittest discover -s tests -t . -v
 ```
 
-The unit and integration fixtures are synthetic and offline. They cover deterministic inventory, exclusions, invalid inputs, scoped authorization, ownership validation, `.git` confinement, bounded scratch cleanup, bounded external orphan recovery, resource budgets, closed-schema report sanitization, ASBE UTF-8 coverage, bounded dependency context, estimated vs exact token counts, parser absence and error recovery, detector-independent plans, validation manifests, packaging discovery, and (when `mcp` extra is installed) a local MCP stdio handshake.
+Smoke-test the CLI directly:
 
-Qualified offline Linux Docker execution is the sole supported runtime for this candidate; native Windows audit execution is unsupported. Optional parser and MCP checks are reported as skipped when their extras are absent. Mock or unavailable detector adapters do not count as model smoke tests.
+```powershell
+aihumanifier --help
+aihumanifier audit --help
+aihumanifier analyze --help
+aihumanifier critique --help
+aihumanifier refine --help
+aihumanifier validate --help
+aihumanifier compare --help
+aihumanifier report --help
+aihumanifier recover --help
+```
 
-Acceptance requires exact candidate identity, unchanged target worktree fingerprints, passing applicable tests, explicit skipped checks, dependency and license inventory, docs/example review, and independent governance findings. No test result is a merge, release, deployment, security, accessibility, or authorship approval.
+The synthetic offline suite verifies:
+- Deterministic committed-blob inventory, literal path inclusion/exclusion, `HEAD` resolution vs full `--commit` pinning, cumulative skipped-blob byte budgeting, secret-indicator redaction, and repository non-mutation.
+- `.git` traversal/alternate/reparse-point/junction/symlink blocking, unsafe `.git/config` rejection, bounded child subprocess output/timeout enforcement, stdout-only report emission with fail-closed rejection of legacy `--output`/`--overwrite` flags even under concurrent parent junction-swap conditions (zero report file creation or destination mutation), and non-destructive manual recovery guidance (`recover` / `recover_run_orphans`) that never deletes or enumerates files even under concurrent junction-race attempts.
+- Strict JSON decoding (nesting depth, node count, duplicate keys, lone surrogates, finite numbers, integer-digit bounds, circular structures), closed report schemas, forged ASBE capability flag blocking, and Markdown/HTML escaping.
+- Optional pinned Tree-sitter JavaScript AST diagnostics (`JS-COMPLEXITY-001`, `JS-REDUNDANCY-001`), explicit `lexical_fallback` / `partial_parse` / `depth_limit`, stdlib `lexical_structural` diagnostics (`JS-NESTING-001`, `JS-FILE-SIZE-001`), ASBE 100% UTF-8 coverage, bounded dependency context, and detector-independent refinement plans.
+- Native wheel/sdist packaging and clean installation without MCP dependencies or scripts.
 
+## Note on prior Docker/MCP validation
+
+Previous Linux Docker container confinement instructions (`sha256:56b500...`) and MCP handshake suites have been superseded by native execution in Task 85; historical Docker qualification records remain archived in the external evidence store only and are not required for active development.

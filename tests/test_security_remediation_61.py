@@ -14,7 +14,6 @@ from pathlib import Path
 
 from aihumanifier.analyzer import analyze_inventory
 from aihumanifier.errors import InputError, ScopeError
-from aihumanifier.mcp_server import _utf8_byte_len
 from aihumanifier.reporting import (
     load_json_file,
     parse_strict_json_object,
@@ -31,11 +30,12 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = os.fspath(REPO_ROOT / "src") + os.pathsep + os.fspath(REPO_ROOT)
     return subprocess.run(
-        [sys.executable, "-m", "aihumanifier", *args],
+        [sys.executable, "-B", "-m", "aihumanifier", *args],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
 
@@ -53,7 +53,6 @@ class SecurityRemediation61Tests(unittest.TestCase):
         rep = self._sample_report_dict()
         base = json.dumps(rep)
 
-        # Escaped lone high/low surrogates and reversed surrogate pair in JSON text
         escaped_cases = (
             '{"bad\\uD800key": 1}',
             '{"bad\\uDBFFkey": 1}',
@@ -70,7 +69,6 @@ class SecurityRemediation61Tests(unittest.TestCase):
             with self.assertRaisesRegex(InputError, "surrogate"):
                 parse_strict_json_object(raw)
 
-        # Direct in-memory Python lone surrogates at sanitization/serialization/render boundaries
         for bad_str in ("src/\ud800.js", "src/\udfff.js", "\udc00\ud800"):
             with self.assertRaisesRegex(ScopeError, "surrogate"):
                 sanitize_report_data({"path": bad_str})
@@ -96,29 +94,24 @@ class SecurityRemediation61Tests(unittest.TestCase):
                     load_json_file(in_path)
 
                 for fmt in ("json", "markdown"):
-                    out_path = Path(tmp) / f"out.{fmt}"
                     proc = _run_cli(
                         "report",
                         os.fspath(in_path),
                         "--format",
                         fmt,
-                        "--output",
-                        os.fspath(out_path),
                     )
                     self.assertNotEqual(proc.returncode, 0)
                     self.assertEqual(proc.stdout, "")
                     self.assertNotIn("Traceback", proc.stderr)
                     self.assertNotIn("UnicodeEncodeError", proc.stderr)
-                    self.assertFalse(out_path.exists())
+                    self.assertEqual([p.name for p in Path(tmp).iterdir()], ["surrogate.json"])
 
     def test_preserves_valid_surrogate_pairs_and_multilingual_unicode(self) -> None:
-        # Valid JSON surrogate pairs (\uD83D\uDE00 -> 😀, \uD834\uDD1E -> 𝄞)
         parsed = parse_strict_json_object('{"emoji": "\\uD83D\\uDE00", "clef": "\\uD834\\uDD1E", "jp": "日本語"}')
         self.assertEqual(parsed["emoji"], "😀")
         self.assertEqual(parsed["clef"], "𝄞")
         self.assertEqual(parsed["jp"], "日本語")
 
-        # End-to-end synthetic repo with valid multilingual BMP + supplementary-plane path
         unicode_rel = "src/café_日本語_🚀.js"
         temporary, root, commit = make_repository({
             unicode_rel: "function nested(a) { return a ? (a > 1 ? 1 : 2) : 0; }\n",
@@ -138,14 +131,9 @@ class SecurityRemediation61Tests(unittest.TestCase):
             self.assertIn("日本語", md)
             self.assertIn("🚀", md)
 
-    def test_adjacent_unicode_mcp_and_malformed_json_boundaries(self) -> None:
-        # MCP UTF-8 byte length helper rejects lone surrogates cleanly with InputError
-        with self.assertRaises(InputError):
-            _utf8_byte_len('{"a": "\ud800"}')
-        self.assertEqual(_utf8_byte_len('{"a": "🚀"}'), 13)
-
-        # Duplicate keys, non-finite constants, malformed JSON, and deep nesting still fail cleanly
+    def test_adjacent_unicode_and_malformed_json_boundaries(self) -> None:
         for bad in (
+            '{"a": "\ud800"}',
             '{"a": 1, "a": 2}',
             '{"a": NaN}',
             '{"a": Infinity}',

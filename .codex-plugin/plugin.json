@@ -7,7 +7,7 @@
   "interface": {
     "displayName": "AiHumanifier",
     "shortDescription": "Read-only JS quality review",
-    "longDescription": "Performs deterministic, read-only audits of committed JavaScript (.js, .cjs, .mjs) blobs at pinned commit IDs with scoped authorization, strict resource budgets, sanitized reporting, and opt-in AST-aware semantic block extraction (ASBE).",
+    "longDescription": "Performs deterministic, native local read-only audits of committed JavaScript (.js, .cjs, .mjs) blobs at pinned commits with scoped path controls, bounded resource budgets, sanitized reporting, and opt-in AST-aware semantic block extraction (ASBE).",
     "developerName": "AiHumanifier Contributors",
     "category": "Code Quality",
     "capabilities": [
@@ -16,6 +16,6 @@
       "evidence-backed-refinement-plans",
       "opt-in-asbe-segmentation"
     ],
-    "defaultPrompt": "Review an explicitly authorized synthetic JavaScript fixture locally; produce a sanitized report without modifying source."
+    "defaultPrompt": "Review committed JavaScript quality locally with read-only diagnostics and return a sanitized report without modifying source."
   }
 }
