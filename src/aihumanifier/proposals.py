@@ -56,6 +56,12 @@ _PRESERVE_CONTRACTS: dict[str, list[str]] = {
     "REVIEW_MODULE_BOUNDARIES": [
         "Preserve public module exports, import contracts, and initialization order.",
     ],
+    "REVIEW_RESOURCE_CLEANUP": [
+        "Preserve resource ownership transfers and ensure teardown executes safely on all exit paths.",
+    ],
+    "HANDLE_OR_RETURN_PROMISE": [
+        "Preserve intended asynchronous concurrency and ensure rejections are handled or propagated to callers.",
+    ],
     "REFINE_IDENTIFIER_OR_DOC": [
         "Preserve runtime behavior, serialized property names, and public API signatures.",
     ],
@@ -103,6 +109,12 @@ _ACCEPTANCE_CRITERIA: dict[str, list[str]] = {
     ],
     "REVIEW_MODULE_BOUNDARIES": [
         "Module import and contract tests pass across all in-scope dependents.",
+    ],
+    "REVIEW_RESOURCE_CLEANUP": [
+        "Lifecycle tests verify acquired timers, listeners, or handles are released on normal and error paths.",
+    ],
+    "HANDLE_OR_RETURN_PROMISE": [
+        "Async tests verify rejected promises are handled or propagated without unhandled rejection events.",
     ],
     "REFINE_IDENTIFIER_OR_DOC": [
         "Lint, type, and unit tests pass with all references updated consistently.",

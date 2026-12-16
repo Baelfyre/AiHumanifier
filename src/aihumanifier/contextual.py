@@ -15,7 +15,7 @@ from .errors import InputError, ScopeError
 from .js_rules import load_catalog
 from .reporting import MAX_REPORT_BYTES, parse_strict_json_object
 from .scoring import load_rubric
-from .security import _any_reparse_component, has_secret_indicator, is_reparse_or_symlink, safe_repo_path
+from .security import has_secret_indicator, read_regular_file_bounded_no_follow, safe_repo_path
 
 _HEX_COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -93,20 +93,11 @@ def load_contextual_packet_source(source: str) -> dict[str, Any]:
             raise InputError("contextual input is not valid UTF-8 JSON") from exc
         return parse_strict_json_object(text, max_bytes=MAX_REPORT_BYTES)
 
-    raw_path = Path(source).expanduser()
-    abs_path = Path(os.path.abspath(os.fspath(raw_path)))
-    if is_reparse_or_symlink(raw_path) or _any_reparse_component(abs_path):
-        raise InputError("contextual input cannot be or traverse a symbolic link or reparse point")
-    candidate = raw_path.resolve(strict=True)
-    st = candidate.stat()
-    if not stat.S_ISREG(st.st_mode):
-        raise InputError("contextual input must be a regular JSON file")
-    if st.st_size > MAX_REPORT_BYTES:
-        raise ScopeError(f"input exceeds the {MAX_REPORT_BYTES}-byte limit")
-    with candidate.open("rb") as stream:
-        raw = stream.read(MAX_REPORT_BYTES + 1)
-    if len(raw) > MAX_REPORT_BYTES:
-        raise ScopeError(f"input exceeds the {MAX_REPORT_BYTES}-byte limit")
+    raw = read_regular_file_bounded_no_follow(
+        source,
+        max_bytes=MAX_REPORT_BYTES,
+        label="contextual input",
+    )
     if has_secret_indicator(raw):
         raise InputError("contextual input contains secret indicators")
     try:

@@ -8,7 +8,8 @@ from typing import Any
 
 from .correlation import compute_semantic_match_key
 from .errors import InputError
-from .scoring import load_rubric, paired_score_delta
+from .js_rules import catalog_sha256
+from .scoring import load_rubric, paired_score_delta, rubric_sha256
 
 
 def _file_parse_map(report: dict[str, Any]) -> dict[str, str]:
@@ -66,9 +67,16 @@ def compare_audit_reports(
     dim_ids = [d["id"] for d in rubric["dimensions"]]
     noncomparable_reasons: list[str] = []
 
-    for field in ("catalog_version", "rubric_version", "profile_id"):
+    for field in ("catalog_version", "catalog_sha256", "rubric_version", "rubric_sha256", "profile_id"):
         if baseline.get(field) != candidate.get(field):
             noncomparable_reasons.append(f"{field}_mismatch")
+
+    trusted_cat_sha = catalog_sha256()
+    trusted_rub_sha = rubric_sha256()
+    if baseline.get("catalog_sha256") != trusted_cat_sha or candidate.get("catalog_sha256") != trusted_cat_sha:
+        noncomparable_reasons.append("untrusted_catalog_sha256")
+    if baseline.get("rubric_sha256") != trusted_rub_sha or candidate.get("rubric_sha256") != trusted_rub_sha:
+        noncomparable_reasons.append("untrusted_rubric_sha256")
 
     b_assess = baseline.get("assessment", {})
     c_assess = candidate.get("assessment", {})

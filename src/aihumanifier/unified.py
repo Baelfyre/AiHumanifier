@@ -14,7 +14,7 @@ from .contextual import validate_contextual_packet
 from .contracts import InventoryResult
 from .correlation import canonical_digest, correlate_observations
 from .errors import InputError
-from .js_rules import catalog_sha256, load_catalog
+from .js_rules import catalog_sha256, evaluate_static_import_graph_scc, load_catalog
 from .proposals import build_proposals
 from .scoring import (
     compute_eligible_sloc,
@@ -115,6 +115,7 @@ def run_unified_audit(
     file_sloc_by_path: dict[str, int] = {}
     ast_spans_by_path: dict[str, list[tuple[int, int, str]]] = {}
     scope_spans_by_path: dict[str, list[tuple[int, int, str]]] = {}
+    imports_by_path: dict[str, dict[str, Any]] = {}
     raw_det_observations: list[dict[str, Any]] = []
     opportunity_totals: dict[str, int] = defaultdict(int)
     ast_parsed_bytes = 0
@@ -128,10 +129,12 @@ def run_unified_audit(
 
         top_spans: list[tuple[int, int, str]] = []
         sc_spans: list[tuple[int, int, str]] = []
+        file_imports: dict[str, Any] = {}
         parse_summary, _legacy_ast_findings, p14_obs, p14_opps = analyze_javascript_ast_unified(
             unit,
             top_level_spans=top_spans,
             scope_spans=sc_spans,
+            static_imports=file_imports,
         )
         file_parse_status[unit.path] = parse_summary.status
         if parse_summary.status == "ok":
@@ -140,6 +143,7 @@ def run_unified_audit(
                 ast_spans_by_path[unit.path] = top_spans
             if sc_spans:
                 scope_spans_by_path[unit.path] = sc_spans
+            imports_by_path[unit.path] = file_imports
             raw_det_observations.extend(p14_obs)
             for rid, count in p14_opps.items():
                 opportunity_totals[rid] += int(count)
@@ -162,6 +166,21 @@ def run_unified_audit(
                 "decision_node_count": parse_summary.decision_node_count,
             }
         )
+
+    all_files_ast_ok = bool(inventory.units) and all(st == "ok" for st in file_parse_status.values())
+    arc_scope_incomplete = (
+        inventory.skipped.get("outside_authorized_path_scope", 0) > 0
+        or (inventory.selected_files < inventory.eligible_files)
+        or any(inventory.skipped.get(k, 0) > 0 for k in _EXPOSURE_UNKNOWN_SKIP_KEYS)
+    )
+    units_by_path = {u.path: u for u in inventory.units}
+    arc_obs, arc_cov = evaluate_static_import_graph_scc(
+        units_by_path,
+        imports_by_path,
+        scope_incomplete=arc_scope_incomplete,
+    )
+    if all_files_ast_ok:
+        raw_det_observations.extend(arc_obs)
 
     det_observations, _det_groups, _det_clusters = correlate_observations(
         snapshot_id,
@@ -194,11 +213,14 @@ def run_unified_audit(
         "provided": False,
         "trust_policy": trust_policy,
         "criteria_assessed": [],
+        "verified_criteria": [],
+        "attested_criteria": [],
         "coverage_claims_count": 0,
     }
     combined_raw_obs = list(raw_det_observations)
     contextual_decisions: list[dict[str, Any]] = []
-    assessed_ctx_rules: set[str] = set()
+    verified_assessed_ctx_rules: set[str] = set()
+    attested_ctx_rules: set[str] = set()
     ctx_claims_by_rule: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
     if contextual_packet is not None:
@@ -216,16 +238,19 @@ def run_unified_audit(
         combined_raw_obs.extend(ctx_obs)
         contextual_decisions.extend(ctx_decisions)
         for o in ctx_obs:
-            assessed_ctx_rules.add(o["rule_id"])
+            # Contextual observations are host-attested; they never self-certify verified coverage under verified_only
+            attested_ctx_rules.add(o["rule_id"])
         for cl in ctx_claims:
             cl_rid = known_opportunities[cl["opportunity_id"]]
             ctx_claims_by_rule[cl_rid].append(cl)
             if cl["status"] in {"assessed", "not_applicable"}:
-                assessed_ctx_rules.add(cl_rid)
+                attested_ctx_rules.add(cl_rid)
         contextual_summary = {
             "provided": True,
             "trust_policy": trust_policy,
-            "criteria_assessed": sorted(assessed_ctx_rules),
+            "criteria_assessed": sorted(verified_assessed_ctx_rules),
+            "verified_criteria": sorted(verified_assessed_ctx_rules),
+            "attested_criteria": sorted(attested_ctx_rules),
             "coverage_claims_count": len(ctx_claims),
             **ctx_meta,
         }
@@ -237,9 +262,9 @@ def run_unified_audit(
         trust_policy=trust_policy,
     )
 
-    all_files_ast_ok = bool(inventory.units) and all(st == "ok" for st in file_parse_status.values())
     rule_coverage: dict[str, dict[str, Any]] = {}
     incomplete_dimensions: set[str] = set()
+    attested_incomplete_dimensions: set[str] = set()
     incomplete_reasons: list[str] = []
 
     for rule in catalog["rules"]:
@@ -255,15 +280,24 @@ def run_unified_audit(
                 "reason": "deferred_in_profile",
             }
             incomplete_dimensions.add(dim)
+            attested_incomplete_dimensions.add(dim)
         elif "contextual" in caps:
             opp_ids = contextual_opps_by_rule.get(rid, [])
-            if rid in assessed_ctx_rules:
+            if rid in verified_assessed_ctx_rules:
                 rule_coverage[rid] = {
                     "status": "assessed",
                     "opportunities": len(opp_ids),
                     "opportunity_ids": opp_ids,
                     "reason": "contextual_packet_supplied",
                 }
+            elif rid in attested_ctx_rules:
+                rule_coverage[rid] = {
+                    "status": "not_assessed",
+                    "opportunities": len(opp_ids),
+                    "opportunity_ids": opp_ids,
+                    "reason": "contextual_attested_unverified",
+                }
+                incomplete_dimensions.add(dim)
             else:
                 rule_coverage[rid] = {
                     "status": "not_assessed",
@@ -272,6 +306,27 @@ def run_unified_audit(
                     "reason": "contextual_input_not_provided",
                 }
                 incomplete_dimensions.add(dim)
+                attested_incomplete_dimensions.add(dim)
+        elif "module_graph" in caps:
+            if not inventory.units:
+                rule_coverage[rid] = {
+                    "status": "not_applicable",
+                    "opportunities": 0,
+                    "reason": "empty_scope",
+                }
+            elif not all_files_ast_ok:
+                rule_coverage[rid] = {
+                    "status": "not_assessed",
+                    "opportunities": None,
+                    "reason": "incomplete_ast_parse",
+                }
+                incomplete_dimensions.add(dim)
+                attested_incomplete_dimensions.add(dim)
+            else:
+                rule_coverage[rid] = dict(arc_cov)
+                if arc_cov["status"] == "not_assessed":
+                    incomplete_dimensions.add(dim)
+                    attested_incomplete_dimensions.add(dim)
         elif "ast" in caps:
             if not inventory.units:
                 rule_coverage[rid] = {
@@ -293,6 +348,7 @@ def run_unified_audit(
                     "reason": "incomplete_ast_parse",
                 }
                 incomplete_dimensions.add(dim)
+                attested_incomplete_dimensions.add(dim)
         else:
             rule_coverage[rid] = {
                 "status": "assessed" if inventory.units else "not_applicable",
@@ -378,6 +434,18 @@ def run_unified_audit(
         incomplete_dimensions=incomplete_dimensions,
         rubric=rubric,
     )
+    attested_view = score_from_units(
+        total_sloc,
+        confirmed_units,
+        critical_override=critical_override,
+        fully_assessed=fully_assessed,
+        has_disputes=has_disputes,
+        empty_scope=empty_scope,
+        incomplete_dimensions=attested_incomplete_dimensions,
+        rubric=rubric,
+    )
+    assessment["verified_conditional_ceiling"] = assessment["conditional_ceiling"]
+    assessment["attested_conditional_ceiling"] = attested_view["conditional_ceiling"]
     assessment["scoring_policy"] = trust_policy
     assessment["confirmed_units_by_dimension"] = confirmed_units
     assessment["attested_units_by_dimension"] = attested_units

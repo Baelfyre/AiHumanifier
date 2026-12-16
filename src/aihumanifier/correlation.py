@@ -213,6 +213,9 @@ def correlate_observations(
                     if m["disposition"] == "confirmed" and m.get("confirmation_basis") == "locally_verified":
                         # Never erase a locally verified defect on host assertion alone
                         adjudications[-1]["effect"] = "dispute_recorded_local_penalty_preserved"
+                    elif trust_policy == "verified_only" and m.get("evidence_kind") in {"ast", "lexical", "lexical_structural"}:
+                        # Host claims cannot override established deterministic evidence under verified_only
+                        adjudications[-1]["effect"] = "dispute_recorded_deterministic_preserved"
                     elif trust_policy == "attested_review" and d_action == "exception":
                         disposition = "justified_exception"
                         confirmation_basis = "reviewer_attested"

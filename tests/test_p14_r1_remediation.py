@@ -244,9 +244,13 @@ class P14R1RemediationTests(unittest.TestCase):
             ],
         )
         res = run_unified_audit(inv, contextual_packet=good_pkt)
-        self.assertEqual(res["coverage"]["rules"]["CTX-ARC-001"]["status"], "assessed")
+        self.assertEqual(res["coverage"]["rules"]["CTX-ARC-001"]["status"], "not_assessed")
+        self.assertEqual(res["coverage"]["rules"]["CTX-ARC-001"]["reason"], "contextual_attested_unverified")
+        self.assertEqual(res["coverage"]["contextual"]["verified_criteria"], [])
+        self.assertEqual(res["coverage"]["contextual"]["attested_criteria"], ["CTX-ARC-001"])
         self.assertEqual(res["coverage"]["contextual"]["coverage_claims_count"], 1)
         self.assertEqual(res["assessment"]["total_penalty"], "0.000000")
+        self.assertEqual(res["assessment"]["verified_conditional_ceiling"], base["assessment"]["conditional_ceiling"])
 
         # Unknown opportunity_id rejected with controlled InputError
         bad_opp_pkt = _packet_for(

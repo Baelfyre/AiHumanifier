@@ -83,6 +83,222 @@ def _any_reparse_component(path: Path, *, stop_at: Path | None = None) -> bool:
         cur = parent
 
 
+def _strip_win32_extended_prefix(path_str: str) -> str:
+    if path_str.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path_str[8:]
+    if path_str.startswith("\\\\?\\"):
+        return path_str[4:]
+    return path_str
+
+
+def _read_regular_file_windows_no_follow(
+    abs_path: Path,
+    expected_resolved: Path,
+    *,
+    max_bytes: int,
+    label: str,
+) -> bytes:
+    """Open a regular file on Windows without following reparse points and verify opened-handle identity."""
+    import msvcrt
+
+    GENERIC_READ = 0x80000000
+    FILE_SHARE_READ = 0x00000001
+    OPEN_EXISTING = 3
+    FILE_ATTRIBUTE_DIRECTORY = 0x00000010
+    FILE_ATTRIBUTE_NORMAL = 0x00000080
+    FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+    FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    FILE_TYPE_DISK = 0x0001
+    VOLUME_NAME_DOS = 0x0
+    FILE_NAME_NORMALIZED = 0x0
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class _FileTime(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    class _ByHandleFileInformation(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", _FileTime),
+            ("ftLastAccessTime", _FileTime),
+            ("ftLastWriteTime", _FileTime),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.GetFileType.argtypes = [wintypes.HANDLE]
+    k32.GetFileType.restype = wintypes.DWORD
+    k32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ByHandleFileInformation)]
+    k32.GetFileInformationByHandle.restype = wintypes.BOOL
+    k32.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+
+    handle = k32.CreateFileW(
+        os.fspath(abs_path),
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if not handle or handle == INVALID_HANDLE_VALUE:
+        raise InputError(f"{label} could not be opened safely")
+
+    transferred = False
+    try:
+        if k32.GetFileType(handle) != FILE_TYPE_DISK:
+            raise InputError(f"{label} must be a regular file")
+        info = _ByHandleFileInformation()
+        if not k32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise InputError(f"{label} handle identity could not be verified")
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
+            raise InputError(f"{label} cannot be or traverse a symbolic link or reparse point")
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
+            raise InputError(f"{label} must be a regular file")
+        file_size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
+        if file_size > max_bytes:
+            raise ScopeError(f"{label} exceeds the {max_bytes}-byte limit")
+
+        needed = k32.GetFinalPathNameByHandleW(handle, None, 0, VOLUME_NAME_DOS | FILE_NAME_NORMALIZED)
+        if needed == 0:
+            raise InputError(f"{label} final handle path could not be verified")
+        buf = ctypes.create_unicode_buffer(needed + 1)
+        written = k32.GetFinalPathNameByHandleW(handle, buf, needed + 1, VOLUME_NAME_DOS | FILE_NAME_NORMALIZED)
+        if written == 0 or written > needed:
+            raise InputError(f"{label} final handle path could not be verified")
+        final_path = _strip_win32_extended_prefix(buf.value)
+        if os.path.normcase(os.path.normpath(final_path)) != os.path.normcase(os.path.normpath(os.fspath(expected_resolved))):
+            raise InputError(f"{label} path changed during open (reparse or race detected)")
+        if _any_reparse_component(Path(final_path)):
+            raise InputError(f"{label} cannot be or traverse a symbolic link or reparse point")
+
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+        transferred = True
+    finally:
+        if not transferred:
+            k32.CloseHandle(handle)
+
+    with os.fdopen(fd, "rb") as stream:
+        raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ScopeError(f"{label} exceeds the {max_bytes}-byte limit")
+    return raw
+
+
+def _read_regular_file_posix_no_follow(
+    abs_path: Path,
+    *,
+    max_bytes: int,
+    label: str,
+) -> bytes:
+    """Open a regular file read-only on POSIX by walking components with O_NOFOLLOW via openat and verifying fstat."""
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    if o_nofollow == 0:
+        raise InputError(f"{label} cannot be opened safely without O_NOFOLLOW support")
+
+    parts = abs_path.parts
+    if not parts or parts[0] != os.sep:
+        raise InputError(f"{label} path must be absolute")
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.open.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    libc.open.restype = ctypes.c_int
+    libc.openat.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    libc.openat.restype = ctypes.c_int
+
+    dir_fd = int(libc.open(os.fsencode(os.sep), os.O_RDONLY | o_dir | o_cloexec))
+    if dir_fd < 0:
+        raise InputError(f"{label} root directory could not be opened safely")
+    file_fd: int | None = None
+    try:
+        for component in parts[1:-1]:
+            if component in ("", ".", ".."):
+                raise InputError(f"{label} contains unsafe path component")
+            next_fd = int(libc.openat(dir_fd, os.fsencode(component), os.O_RDONLY | o_dir | o_nofollow | o_cloexec))
+            if next_fd < 0:
+                raise InputError(f"{label} cannot be or traverse a symbolic link or reparse point")
+            os.close(dir_fd)
+            dir_fd = next_fd
+        leaf = parts[-1]
+        if leaf in ("", ".", ".."):
+            raise InputError(f"{label} must be a regular file")
+        opened = int(libc.openat(dir_fd, os.fsencode(leaf), os.O_RDONLY | o_nofollow | o_cloexec))
+        if opened < 0:
+            raise InputError(f"{label} cannot be or traverse a symbolic link or reparse point")
+        file_fd = opened
+    finally:
+        os.close(dir_fd)
+
+    try:
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise InputError(f"{label} must be a regular file")
+        if st.st_size > max_bytes:
+            raise ScopeError(f"{label} exceeds the {max_bytes}-byte limit")
+    except Exception:
+        os.close(file_fd)
+        raise
+
+    with os.fdopen(file_fd, "rb") as stream:
+        raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ScopeError(f"{label} exceeds the {max_bytes}-byte limit")
+    return raw
+
+
+def read_regular_file_bounded_no_follow(
+    source: str | os.PathLike[str],
+    *,
+    max_bytes: int,
+    label: str = "input",
+) -> bytes:
+    """Safely open and read at most max_bytes from a regular file without symlink/reparse TOCTOU races."""
+    if max_bytes <= 0:
+        raise ScopeError(f"{label} max_bytes must be positive")
+    raw_path = Path(source).expanduser()
+    abs_path = Path(os.path.abspath(os.fspath(raw_path)))
+    if is_reparse_or_symlink(raw_path) or _any_reparse_component(abs_path):
+        raise InputError(f"{label} cannot be or traverse a symbolic link or reparse point")
+    try:
+        expected_resolved = abs_path.resolve(strict=True)
+    except OSError as exc:
+        raise InputError(f"{label} does not exist or is inaccessible") from exc
+    if _any_reparse_component(expected_resolved):
+        raise InputError(f"{label} cannot be or traverse a symbolic link or reparse point")
+    if os.name == "nt":
+        return _read_regular_file_windows_no_follow(
+            abs_path,
+            expected_resolved,
+            max_bytes=max_bytes,
+            label=label,
+        )
+    return _read_regular_file_posix_no_follow(
+        expected_resolved,
+        max_bytes=max_bytes,
+        label=label,
+    )
+
+
 def parse_allowed_roots(
     raw_roots: Iterable[str | os.PathLike[str]] | None = None,
     *,

@@ -9,13 +9,13 @@ from fractions import Fraction
 from typing import Any
 
 from .errors import InputError
-from .js_rules import load_catalog
+from .js_rules import catalog_sha256, load_catalog
 from .proposals import (
     _ACCEPTANCE_CRITERIA,
     _PRESERVE_CONTRACTS,
     _RISK_TAGS_BY_FAMILY,
 )
-from .scoring import file_score_distribution, load_rubric, score_from_units
+from .scoring import file_score_distribution, load_rubric, rubric_sha256, score_from_units
 from .security import has_secret_indicator, safe_repo_path
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -100,7 +100,9 @@ _COVERAGE_KEYS = frozenset(
 _COV_RULE_REQ_KEYS = frozenset({"status", "opportunities", "reason"})
 _COV_RULE_OPT_KEYS = frozenset({"opportunity_ids"})
 _COV_CTX_REQ_KEYS = frozenset({"provided", "trust_policy", "criteria_assessed"})
-_COV_CTX_OPT_KEYS = frozenset({"coverage_claims_count", "review_mode", "reviewer_id", "model_id"})
+_COV_CTX_OPT_KEYS = frozenset(
+    {"verified_criteria", "attested_criteria", "coverage_claims_count", "review_mode", "reviewer_id", "model_id"}
+)
 
 _OBS_REQ_KEYS = frozenset(
     {
@@ -179,7 +181,7 @@ _ASSESSMENT_REQ_KEYS = frozenset(
         "file_distribution",
     }
 )
-_ASSESSMENT_OPT_KEYS = frozenset({"exposure_rational"})
+_ASSESSMENT_OPT_KEYS = frozenset({"exposure_rational", "verified_conditional_ceiling", "attested_conditional_ceiling"})
 _UNRESOLVED_LEDGER_KEYS = frozenset(
     {"group_id", "disposition", "primary_rule_id", "primary_dimension", "severity", "potential_units"}
 )
@@ -305,7 +307,9 @@ _COV_RULE_REASONS = frozenset(
     {
         "deferred_in_profile",
         "contextual_packet_supplied",
+        "contextual_attested_unverified",
         "contextual_input_not_provided",
+        "missing_dependency_context",
         "empty_scope",
         "ast_evaluated",
         "no_applicable_opportunities",
@@ -443,6 +447,10 @@ def validate_v02_report(
         raise InputError("invalid provenance value in v0.2 report")
     for hex_field in ("catalog_sha256", "rubric_sha256", "snapshot_id", "deterministic_result_id"):
         _req_pat(_req_str(obj, hex_field, "report"), _HEX64_RE, f"report.{hex_field}")
+    if obj["catalog_sha256"] != catalog_sha256():
+        raise InputError("unsupported or forged catalog_sha256 in v0.2 report")
+    if obj["rubric_sha256"] != rubric_sha256():
+        raise InputError("unsupported or forged rubric_sha256 in v0.2 report")
 
     # 1. Source
     source = _req_exact(obj["source"], _SOURCE_KEYS, "report.source")
@@ -542,6 +550,14 @@ def validate_v02_report(
         raise InputError("coverage.contextual.trust_policy is invalid")
     if not isinstance(ctx_cov["criteria_assessed"], list) or any(r not in rules_by_id for r in ctx_cov["criteria_assessed"]):
         raise InputError("coverage.contextual.criteria_assessed contains unknown rule")
+    for ctx_list_key in ("verified_criteria", "attested_criteria"):
+        if ctx_list_key in ctx_cov:
+            if not isinstance(ctx_cov[ctx_list_key], list) or any(r not in rules_by_id for r in ctx_cov[ctx_list_key]):
+                raise InputError(f"coverage.contextual.{ctx_list_key} contains unknown rule")
+    if ctx_cov["trust_policy"] == "verified_only":
+        for crid, cinfo in cov["rules"].items():
+            if "contextual" in set(rules_by_id[crid].get("capabilities", [])) and cinfo["status"] == "assessed":
+                raise InputError(f"contextual rule '{crid}' cannot be marked assessed without verified evidence under verified_only")
     if "coverage_claims_count" in ctx_cov:
         _req_int(ctx_cov, "coverage_claims_count", "coverage.contextual", min_value=0)
     if "review_mode" in ctx_cov and ctx_cov["review_mode"] not in {"host_agent", "human_reviewer", "hybrid"}:
@@ -845,6 +861,27 @@ def validate_v02_report(
             raise InputError(f"forged or mismatched assessment.{exact_key}")
     if "exposure_rational" in assessment and assessment["exposure_rational"] != recomputed.get("exposure_rational"):
         raise InputError("forged or mismatched assessment.exposure_rational")
+    if "verified_conditional_ceiling" in assessment and assessment["verified_conditional_ceiling"] != recomputed["conditional_ceiling"]:
+        raise InputError("forged or mismatched assessment.verified_conditional_ceiling")
+    if "attested_conditional_ceiling" in assessment:
+        att_inc_dims: set[str] = set()
+        attested_ctx_set = set(ctx_cov.get("attested_criteria", ()))
+        for crid, cinfo in cov["rules"].items():
+            if cinfo["status"] == "not_assessed":
+                if not ("contextual" in set(rules_by_id[crid].get("capabilities", [])) and crid in attested_ctx_set):
+                    att_inc_dims.add(dim_by_family[rules_by_id[crid]["ucqt_family"]])
+        recomputed_att = score_from_units(
+            expected_sloc,
+            recomputed_units,
+            critical_override=recomputed_critical,
+            fully_assessed=expected_fully_assessed,
+            has_disputes=recomputed_disputes,
+            empty_scope=expected_empty_scope,
+            incomplete_dimensions=att_inc_dims,
+            rubric=rubric,
+        )
+        if assessment["attested_conditional_ceiling"] != recomputed_att["conditional_ceiling"]:
+            raise InputError("forged or mismatched assessment.attested_conditional_ceiling")
 
     # Verify per-file distribution against recomputed inventory/group units
     fdist = _req_exact(assessment["file_distribution"], _FILE_DIST_KEYS, "assessment.file_distribution")

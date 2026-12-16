@@ -437,9 +437,42 @@ def evaluate_ast_rules(
                 )
             )
 
-    # Function-level checks: JS-CMP-002, JS-EFF-001, JS-IDI-001, JS-ABS-001
+    # Function-level checks: JS-CMP-002, JS-EFF-001, JS-IDI-001, JS-ABS-001, JS-LIF-001, JS-COR-002
+    async_func_names: set[str] = set()
+    for node, _depth, _tern, _parent in nodes:
+        ntype = node.type  # type: ignore[attr-defined]
+        if ntype == "function_declaration" and any(ch.type == "async" for ch in node.children):  # type: ignore[attr-defined]
+            nm = node.child_by_field_name("name")  # type: ignore[attr-defined]
+            if nm is not None:
+                async_func_names.add(_node_text(unit.content, nm))
+        elif ntype == "variable_declarator":
+            nm = node.child_by_field_name("name")  # type: ignore[attr-defined]
+            val = node.child_by_field_name("value")  # type: ignore[attr-defined]
+            if nm is not None and val is not None and val.type in {"arrow_function", "function_expression"}:
+                if any(ch.type == "async" for ch in val.children):
+                    async_func_names.add(_node_text(unit.content, nm))
+
+    _RESOURCE_ACQUIRE_PROPS = frozenset({"setInterval", "addEventListener", "createReadStream", "createWriteStream", "openSync"})
+    _RESOURCE_CLEANUP_TOKENS = {
+        "setInterval": ("clearInterval",),
+        "addEventListener": ("removeEventListener", "signal"),
+        "createReadStream": ("close", "destroy", "pipe"),
+        "createWriteStream": ("close", "destroy", "end"),
+        "openSync": ("closeSync", "close"),
+    }
+
     for fn in func_nodes:
-        for rid in ("JS-COR-001", "JS-ERR-001", "JS-SEC-001", "JS-SEC-002", "JS-CMP-002", "JS-EFF-001", "JS-IDI-001"):
+        for rid in (
+            "JS-COR-001",
+            "JS-COR-002",
+            "JS-ERR-001",
+            "JS-SEC-001",
+            "JS-SEC-002",
+            "JS-CMP-002",
+            "JS-EFF-001",
+            "JS-IDI-001",
+            "JS-LIF-001",
+        ):
             opps[rid] += 1
         opps["JS-ABS-001"] += 1
 
@@ -453,12 +486,16 @@ def evaluate_ast_rules(
         loop_awaits: list[object] = []
 
         # Walk function body WITHOUT descending into nested functions
-        fstack: list[tuple[object, int, bool]] = [(body, 0, False)]
+        fstack: list[tuple[object, int, bool, object | None]] = [(body, 0, False, fn)]
         local_decls: list[tuple[str, object, object]] = []
         ident_uses: dict[str, int] = defaultdict(int)
+        prop_uses: set[str] = set()
+        returned_idents: set[str] = set()
+        resource_acquisitions: list[tuple[str, object, str | None]] = []
+        detached_promises: list[tuple[object, str]] = []
 
         while fstack:
-            cur, cdepth, in_loop = fstack.pop()
+            cur, cdepth, in_loop, cur_parent = fstack.pop()
             ctype = cur.type  # type: ignore[attr-defined]
             if cur is not fn and ctype in _FUNCTION_TYPES:
                 # Count identifier references inside nested closures conservatively
@@ -467,6 +504,8 @@ def evaluate_ast_rules(
                     sub = cstack.pop()
                     if sub.type == "identifier":
                         ident_uses[_node_text(unit.content, sub)] += 1
+                    elif sub.type == "property_identifier":
+                        prop_uses.add(_node_text(unit.content, sub))
                     for sc in sub.named_children:
                         cstack.append(sc)
                 continue
@@ -480,6 +519,10 @@ def evaluate_ast_rules(
                 has_await = True
                 if in_loop:
                     loop_awaits.append(cur)
+            if ctype == "return_statement":
+                for rch in cur.named_children:
+                    if rch.type == "identifier":
+                        returned_idents.add(_node_text(unit.content, rch))
             if ctype == "lexical_declaration" and not has_dynamic_scope:
                 for decl in cur.named_children:
                     if decl.type == "variable_declarator":
@@ -487,10 +530,96 @@ def evaluate_ast_rules(
                         val = decl.child_by_field_name("value")
                         if nm is not None and nm.type == "identifier" and val is not None and val.type in _PURE_LITERAL_TYPES:
                             local_decls.append((_node_text(unit.content, nm), nm, decl))
+            if ctype == "call_expression":
+                callee = cur.child_by_field_name("function")
+                acq_name: str | None = None
+                if callee is not None and callee.type == "identifier":
+                    cname = _node_text(unit.content, callee)
+                    if cname in _RESOURCE_ACQUIRE_PROPS:
+                        acq_name = cname
+                elif callee is not None and callee.type == "member_expression":
+                    prop = callee.child_by_field_name("property")
+                    if prop is not None:
+                        pname = _node_text(unit.content, prop)
+                        if pname in _RESOURCE_ACQUIRE_PROPS:
+                            acq_name = pname
+                if acq_name is not None:
+                    pnode = cur_parent
+                    if pnode is not None and pnode.type == "return_statement":
+                        pass  # Ownership directly transferred via return
+                    else:
+                        bound_var: str | None = None
+                        if pnode is not None and pnode.type == "variable_declarator":
+                            bn = pnode.child_by_field_name("name")
+                            if bn is not None and bn.type == "identifier":
+                                bound_var = _node_text(unit.content, bn)
+                        resource_acquisitions.append((acq_name, cur, bound_var))
+            if ctype == "expression_statement":
+                expr_children = [ch for ch in cur.named_children if ch.type != "comment"]
+                if len(expr_children) == 1:
+                    expr = expr_children[0]
+                    if expr.type == "new_expression":
+                        ctor = expr.child_by_field_name("constructor")
+                        if ctor is not None and ctor.type == "identifier" and _node_text(unit.content, ctor) == "Promise":
+                            detached_promises.append((expr, "new_Promise"))
+                    elif expr.type == "call_expression":
+                        callee = expr.child_by_field_name("function")
+                        args_n = expr.child_by_field_name("arguments")
+                        if callee is not None and callee.type == "member_expression":
+                            prop = callee.child_by_field_name("property")
+                            if prop is not None and _node_text(unit.content, prop) == "then":
+                                arg_items = [a for a in (args_n.named_children if args_n is not None else []) if a.type != "comment"]
+                                if len(arg_items) < 2:
+                                    detached_promises.append((expr, "unhandled_then"))
+                        elif callee is not None and callee.type == "identifier":
+                            cname = _node_text(unit.content, callee)
+                            if cname in async_func_names:
+                                detached_promises.append((expr, f"async_call:{cname}"))
             if ctype == "identifier":
                 ident_uses[_node_text(unit.content, cur)] += 1
+            elif ctype == "property_identifier":
+                prop_uses.add(_node_text(unit.content, cur))
             for ch in reversed(cur.named_children):
-                fstack.append((ch, next_depth, next_loop))
+                fstack.append((ch, next_depth, next_loop, cur))
+
+        all_tokens = set(ident_uses) | prop_uses
+        for acq_name, acq_node, bound_var in resource_acquisitions:
+            if bound_var is not None and bound_var in returned_idents:
+                continue  # Ownership transferred to caller
+            cleanup_tokens = _RESOURCE_CLEANUP_TOKENS.get(acq_name, ())
+            if any(tok in all_tokens for tok in cleanup_tokens):
+                continue
+            observations.append(
+                _obs(
+                    unit=unit,
+                    rule_id="JS-LIF-001",
+                    node=acq_node,
+                    parent_map=parent_map,
+                    scope_labels=scope_labels,
+                    severity="informational",
+                    disposition="advisory",
+                    confidence="medium",
+                    reason_code="UNMATCHED_RESOURCE_ACQUISITION",
+                    facts=[{"fact_code": "RESOURCE_ACQUISITION_OBSERVED", "value": True}],
+                    extra_sig=acq_name,
+                )
+            )
+        for dp_node, dp_kind in detached_promises:
+            observations.append(
+                _obs(
+                    unit=unit,
+                    rule_id="JS-COR-002",
+                    node=dp_node,
+                    parent_map=parent_map,
+                    scope_labels=scope_labels,
+                    severity="informational",
+                    disposition="advisory",
+                    confidence="medium",
+                    reason_code="POTENTIAL_DETACHED_PROMISE",
+                    facts=[{"fact_code": "UNHANDLED_PROMISE_OBSERVED", "value": True}],
+                    extra_sig=dp_kind,
+                )
+            )
 
         if branches > MAX_FUNCTION_BRANCHES or max_ctrl_depth >= MAX_CONTROL_NESTING:
             observations.append(
@@ -569,3 +698,231 @@ def evaluate_ast_rules(
                     )
 
     return observations, dict(opps)
+
+
+MAX_SCC_NODES = 5000
+MAX_SCC_EDGES = 25000
+
+
+def _unquote_js_string(raw: str) -> str | None:
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in {"'", '"'}:
+        return raw[1:-1]
+    return None
+
+
+def extract_static_imports(
+    unit: SourceUnit,
+    nodes: list[tuple[object, int, bool, object | None]],
+) -> dict[str, Any]:
+    """Extract bounded static local relative import/require specifiers and detect dynamic imports."""
+    imports: list[tuple[str, int, int]] = []
+    has_dynamic_import = False
+    for node, _depth, _tern, _parent in nodes:
+        ntype = node.type  # type: ignore[attr-defined]
+        if ntype in {"import_statement", "export_statement"}:
+            src = node.child_by_field_name("source")  # type: ignore[attr-defined]
+            if src is not None and src.type == "string":
+                spec = _unquote_js_string(_node_text(unit.content, src))
+                if spec is not None and spec.startswith("."):
+                    imports.append((spec, node.start_byte, node.end_byte))  # type: ignore[attr-defined]
+        elif ntype == "call_expression":
+            fn = node.child_by_field_name("function")  # type: ignore[attr-defined]
+            args_n = node.child_by_field_name("arguments")  # type: ignore[attr-defined]
+            if fn is not None and fn.type == "import":
+                has_dynamic_import = True
+            elif fn is not None and fn.type == "identifier" and _node_text(unit.content, fn) == "require":
+                arg_items = [a for a in (args_n.named_children if args_n is not None else []) if a.type != "comment"]
+                if len(arg_items) == 1 and arg_items[0].type == "string":
+                    spec = _unquote_js_string(_node_text(unit.content, arg_items[0]))
+                    if spec is not None and spec.startswith("."):
+                        imports.append((spec, node.start_byte, node.end_byte))  # type: ignore[attr-defined]
+                else:
+                    has_dynamic_import = True
+    return {
+        "relative_imports": imports,
+        "has_dynamic_import": has_dynamic_import,
+    }
+
+
+def _resolve_local_js_specifier(from_path: str, specifier: str, known_paths: set[str]) -> str | None:
+    """Resolve a relative POSIX JS module specifier against audited repository paths."""
+    from pathlib import PurePosixPath
+
+    base_parts = list(PurePosixPath(from_path).parent.parts)
+    for part in PurePosixPath(specifier).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not base_parts:
+                return None
+            base_parts.pop()
+        else:
+            base_parts.append(part)
+    if not base_parts:
+        return None
+    base = "/".join(base_parts)
+    candidates = (
+        base,
+        f"{base}.js",
+        f"{base}.mjs",
+        f"{base}.cjs",
+        f"{base}/index.js",
+        f"{base}/index.mjs",
+        f"{base}/index.cjs",
+    )
+    for cand in candidates:
+        if cand in known_paths:
+            return cand
+    return None
+
+
+def evaluate_static_import_graph_scc(
+    units_by_path: dict[str, SourceUnit],
+    imports_by_path: dict[str, dict[str, Any]],
+    *,
+    scope_incomplete: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Run bounded iterative Tarjan SCC over in-scope static local JS imports for JS-ARC-001."""
+    paths = sorted(units_by_path.keys())
+    known_paths = set(paths)
+    if not paths:
+        return [], {"status": "not_applicable", "opportunities": 0, "reason": "empty_scope"}
+
+    incomplete_context = bool(scope_incomplete)
+    if len(paths) > MAX_SCC_NODES:
+        incomplete_context = True
+        paths = paths[:MAX_SCC_NODES]
+        known_paths = set(paths)
+
+    adj: dict[str, list[str]] = {p: [] for p in paths}
+    edge_spans: dict[tuple[str, str], tuple[int, int]] = {}
+    edge_count = 0
+
+    for path in paths:
+        info = imports_by_path.get(path)
+        if info is None:
+            incomplete_context = True
+            continue
+        if info.get("has_dynamic_import"):
+            incomplete_context = True
+        for spec, sb, eb in info.get("relative_imports", []):
+            target = _resolve_local_js_specifier(path, spec, known_paths)
+            if target is None:
+                incomplete_context = True
+                continue
+            if edge_count >= MAX_SCC_EDGES:
+                incomplete_context = True
+                break
+            if (path, target) not in edge_spans:
+                adj[path].append(target)
+                edge_spans[(path, target)] = (sb, eb)
+                edge_count += 1
+
+    # Iterative Tarjan SCC algorithm
+    index_counter = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    on_stack: set[str] = set()
+    tarjan_stack: list[str] = []
+    sccs: list[list[str]] = []
+
+    for start in paths:
+        if start in indices:
+            continue
+        call_stack: list[tuple[str, int]] = [(start, 0)]
+        indices[start] = lowlink[start] = index_counter
+        index_counter += 1
+        tarjan_stack.append(start)
+        on_stack.add(start)
+
+        while call_stack:
+            v, ni = call_stack[-1]
+            neighbors = adj[v]
+            if ni < len(neighbors):
+                call_stack[-1] = (v, ni + 1)
+                w = neighbors[ni]
+                if w not in indices:
+                    indices[w] = lowlink[w] = index_counter
+                    index_counter += 1
+                    tarjan_stack.append(w)
+                    on_stack.add(w)
+                    call_stack.append((w, 0))
+                elif w in on_stack:
+                    if indices[w] < lowlink[v]:
+                        lowlink[v] = indices[w]
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if lowlink[v] < lowlink[parent]:
+                        lowlink[parent] = lowlink[v]
+                if lowlink[v] == indices[v]:
+                    comp: list[str] = []
+                    while True:
+                        w = tarjan_stack.pop()
+                        on_stack.remove(w)
+                        comp.append(w)
+                        if w == v:
+                            break
+                    comp.sort()
+                    if len(comp) >= 2 or (len(comp) == 1 and comp[0] in adj[comp[0]]):
+                        sccs.append(comp)
+
+    cat = load_catalog()["_rules_by_id"]["JS-ARC-001"]
+    observations: list[dict[str, Any]] = []
+    for comp in sorted(sccs, key=lambda c: c[0]):
+        primary_path = comp[0]
+        unit = units_by_path[primary_path]
+        comp_set = set(comp)
+        anchor_span: tuple[int, int] | None = None
+        for dst in adj[primary_path]:
+            if dst in comp_set and (primary_path, dst) in edge_spans:
+                anchor_span = edge_spans[(primary_path, dst)]
+                break
+        sb, eb = anchor_span if anchor_span is not None else (0, max(1, min(unit.byte_count, 1)))
+        sig = hashlib.sha256(("cycle:" + ",".join(comp)).encode("utf-8")).hexdigest()
+        observations.append(
+            {
+                "rule_id": "JS-ARC-001",
+                "rule_version": cat["version"],
+                "ucqt_family": cat["ucqt_family"],
+                "severity": "informational",
+                "disposition": "advisory",
+                "confidence": "high",
+                "confirmation_basis": "deterministic_observation",
+                "evidence_kind": "ast",
+                "reason_code": "STATIC_IMPORT_CYCLE_OBSERVED",
+                "action_code": cat["action_code"],
+                "principles": list(cat.get("principles", [])),
+                "path": primary_path,
+                "source_sha256": unit.sha256,
+                "start_byte": sb,
+                "end_byte": eb,
+                "start_line": _line_at(unit.content, sb),
+                "end_line": _line_at(unit.content, max(sb, eb - 1)),
+                "scope_identity": f"module:{primary_path}",
+                "ancestor_kinds": ["program"],
+                "normalized_signature": sig,
+                "facts": [{"fact_code": "IMPORT_CYCLE_LENGTH", "value": len(comp)}],
+            }
+        )
+
+    if incomplete_context:
+        cov = {
+            "status": "not_assessed",
+            "opportunities": len(paths),
+            "reason": "missing_dependency_context",
+        }
+    elif edge_count == 0 and len(paths) < 2:
+        cov = {
+            "status": "not_applicable",
+            "opportunities": len(paths),
+            "reason": "no_applicable_opportunities",
+        }
+    else:
+        cov = {
+            "status": "assessed",
+            "opportunities": len(paths),
+            "reason": "ast_evaluated",
+        }
+    return observations, cov

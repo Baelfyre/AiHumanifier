@@ -247,9 +247,10 @@ def analyze_javascript_ast_unified(
     *,
     top_level_spans: list[tuple[int, int, str]] | None = None,
     scope_spans: list[tuple[int, int, str]] | None = None,
+    static_imports: dict[str, object] | None = None,
 ) -> tuple[ParseSummary, tuple[Finding, ...], list[dict[str, object]], dict[str, int]]:
     """Single-pass bounded AST parse returning legacy findings plus P14 observations and opportunities."""
-    from .js_rules import evaluate_ast_rules, extract_scope_spans
+    from .js_rules import evaluate_ast_rules, extract_scope_spans, extract_static_imports
 
     if unit.byte_count > MAX_PARSE_BYTES:
         return ParseSummary(
@@ -408,6 +409,8 @@ def analyze_javascript_ast_unified(
         return ParseSummary(status="timeout", parser="tree-sitter-javascript", message="syntax analysis exceeded its time budget"), (), [], {}
     if scope_spans is not None:
         scope_spans.extend(extract_scope_spans(unit, nodes))
+    if static_imports is not None:
+        static_imports.update(extract_static_imports(unit, nodes))
     if top_level_spans is not None:
         top_level_spans.extend((child.start_byte, child.end_byte, "trivia_or_gap" if child.type == "comment" else child.type) for child in root.children if child.end_byte > child.start_byte)
     return ParseSummary(
