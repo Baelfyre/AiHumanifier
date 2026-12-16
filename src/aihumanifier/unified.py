@@ -56,12 +56,21 @@ def compute_snapshot_id(inventory: InventoryResult) -> str:
     )
 
 
+_LEGACY_FALLBACK_REASON_CODES: dict[str, str] = {
+    "JS-FILE-SIZE-001": "LARGE_FILE_SIZE_SIGNAL",
+    "JS-NESTING-001": "DEEP_BRACE_NESTING",
+}
+
+
 def _legacy_finding_to_obs(
     finding: Any,
     unit_sha256: str,
     rules_by_id: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     rule = rules_by_id.get(finding.rule_id, {})
+    reason_code = _LEGACY_FALLBACK_REASON_CODES.get(finding.rule_id)
+    if reason_code is None:
+        raise InputError(f"unsupported lexical fallback rule_id '{finding.rule_id}'")
     return {
         "rule_id": finding.rule_id,
         "rule_version": rule.get("version", finding.rule_version),
@@ -71,7 +80,7 @@ def _legacy_finding_to_obs(
         "confidence": "medium" if finding.evidence_kind == "lexical" else "high",
         "confirmation_basis": "deterministic_observation",
         "evidence_kind": finding.evidence_kind,
-        "reason_code": "STRUCTURAL_ADVISORY",
+        "reason_code": reason_code,
         "action_code": rule.get("action_code", "SIMPLIFY_CONTROL_FLOW"),
         "principles": list(rule.get("principles", [])),
         "path": finding.path,
@@ -80,7 +89,7 @@ def _legacy_finding_to_obs(
         "end_byte": finding.end_byte,
         "start_line": finding.start_line,
         "end_line": finding.end_line,
-        "scope_identity": f"file:{finding.path}",
+        "scope_identity": f"module:{finding.path}",
         "ancestor_kinds": [],
         "normalized_signature": canonical_digest(
             {"rule_id": finding.rule_id, "start": finding.start_byte, "end": finding.end_byte}
