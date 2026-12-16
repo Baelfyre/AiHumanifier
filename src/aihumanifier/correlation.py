@@ -73,6 +73,46 @@ def _correlation_bucket(obs: dict[str, Any]) -> str | None:
     return None
 
 
+def _share_root_cause(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """True only when two observations in a permitted bucket share common-root-cause evidence."""
+    a_id = a.get("observation_id", "")
+    b_id = b.get("observation_id", "")
+    if a_id in b.get("existing_observation_refs", ()) or b_id in a.get("existing_observation_refs", ()):
+        return True
+    if a.get("evidence_kind") == "contextual_packet" and b.get("evidence_kind") == "contextual_packet":
+        return _spans_overlap(a, b) and a.get("scope_identity") == b.get("scope_identity")
+    # File-size supporting signal never merges two unrelated non-overlapping CTX-ARC defects
+    if {a.get("rule_id"), b.get("rule_id")} == {"JS-FILE-SIZE-001", "CTX-ARC-001"}:
+        return _spans_overlap(a, b)
+    if a.get("ucqt_family") == "RED" and a.get("normalized_signature") == b.get("normalized_signature"):
+        return True
+    if a.get("ucqt_family") == "ABS" and a.get("normalized_signature") == b.get("normalized_signature"):
+        return True
+    return _spans_overlap(a, b)
+
+
+def _split_bucket_by_root_cause(members: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    if len(members) <= 1:
+        return [members]
+    clusters: list[list[dict[str, Any]]] = []
+    visited = [False] * len(members)
+    for start in range(len(members)):
+        if visited[start]:
+            continue
+        visited[start] = True
+        comp = [members[start]]
+        queue = [members[start]]
+        while queue:
+            cur = queue.pop()
+            for j, cand in enumerate(members):
+                if not visited[j] and _share_root_cause(cur, cand):
+                    visited[j] = True
+                    comp.append(cand)
+                    queue.append(cand)
+        clusters.append(comp)
+    return clusters
+
+
 def correlate_observations(
     snapshot_id: str,
     raw_observations: list[dict[str, Any]],
@@ -85,16 +125,28 @@ def correlate_observations(
     dim_by_fam = rubric["primary_dimension_by_family"]
     sev_units = rubric["severity_units"]
 
+    # Split standalone observations from referenced decision records (preserve caller safety if mixed)
+    standalone_input: list[dict[str, Any]] = []
+    decision_input: list[dict[str, Any]] = list(contextual_decisions or [])
+    for obs in raw_observations:
+        if obs.get("existing_observation_refs"):
+            decision_input.append(obs)
+        else:
+            standalone_input.append(obs)
+
     # Sort deterministically and assign observation_id + semantic_match_key
     ordered = sorted(
-        raw_observations,
+        standalone_input,
         key=lambda o: (o["path"], o["start_byte"], o["end_byte"], o["rule_id"], o["reason_code"]),
     )
     enriched: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for idx, obs in enumerate(ordered):
         item = dict(obs)
-        oid = compute_observation_id(snapshot_id, item, idx)
+        if item.get("evidence_kind") == "contextual_packet" and item.get("observation_id"):
+            oid = str(item["observation_id"])
+        else:
+            oid = compute_observation_id(snapshot_id, item, idx)
         if oid in seen_ids:
             raise ValueError(f"duplicate observation_id {oid}")
         seen_ids.add(oid)
@@ -105,23 +157,12 @@ def correlate_observations(
 
     # Index contextual decisions targeting existing observation IDs
     disputes_by_obs: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    standalone_ctx: list[dict[str, Any]] = []
-    for dec in contextual_decisions or []:
+    for dec in decision_input:
         refs = dec.get("existing_observation_refs", [])
-        if refs:
-            for ref in refs:
-                disputes_by_obs[ref].append(dec)
-        else:
-            standalone_ctx.append(dec)
+        for ref in refs:
+            disputes_by_obs[ref].append(dec)
 
-    # Append standalone contextual observations
-    for idx, cobs in enumerate(standalone_ctx):
-        item = dict(cobs)
-        item["semantic_match_key"] = compute_semantic_match_key(item)
-        item["primary_dimension"] = dim_by_fam[item["ucqt_family"]]
-        enriched.append(item)
-
-    # Group observations using explicit correlation catalog (preserving co-located independent causes)
+    # Group observations using explicit correlation catalog + common-root-cause proof
     buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
     singles: list[dict[str, Any]] = []
     for item in enriched:
@@ -133,8 +174,7 @@ def correlate_observations(
 
     raw_clusters: list[list[dict[str, Any]]] = []
     for members in buckets.values():
-        # For ARC_SIZE, only merge JS-FILE-SIZE-001 with CTX-ARC-001 if CTX-ARC-001 is present
-        raw_clusters.append(members)
+        raw_clusters.extend(_split_bucket_by_root_cause(members))
     for item in singles:
         raw_clusters.append([item])
 

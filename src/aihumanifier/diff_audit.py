@@ -112,11 +112,11 @@ def compare_audit_reports(
 
     b_active = [
         g for g in baseline.get("groups", [])
-        if g.get("disposition") in {"confirmed", "disputed"}
+        if g.get("disposition") in {"confirmed", "disputed", "advisory"}
     ]
     c_active = [
         g for g in candidate.get("groups", [])
-        if g.get("disposition") in {"confirmed", "disputed"}
+        if g.get("disposition") in {"confirmed", "disputed", "advisory"}
     ]
 
     b_by_key: dict[str, list[tuple[dict[str, Any], str]]] = defaultdict(list)
@@ -230,6 +230,7 @@ def compare_audit_reports(
         "baseline": {
             "source_commit": baseline.get("source", {}).get("source_commit"),
             "snapshot_id": baseline.get("snapshot_id"),
+            "provenance": baseline.get("provenance", "unverified_import"),
             "eligible_sloc": b_sloc,
             "critical_override": bool(b_assess.get("critical_override", False)),
             "confirmed_units_by_dimension": b_units,
@@ -239,6 +240,7 @@ def compare_audit_reports(
         "candidate": {
             "source_commit": candidate.get("source", {}).get("source_commit"),
             "snapshot_id": candidate.get("snapshot_id"),
+            "provenance": candidate.get("provenance", "unverified_import"),
             "eligible_sloc": c_sloc,
             "critical_override": bool(c_assess.get("critical_override", False)),
             "confirmed_units_by_dimension": c_units,

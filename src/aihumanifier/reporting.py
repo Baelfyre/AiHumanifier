@@ -887,7 +887,7 @@ def validate_report_document(
 ) -> dict[str, Any]:
     """Enforce closed report schemas and source-bearing text rejection at report boundaries."""
     if isinstance(data, dict) and data.get("schema_version") == "0.2":
-        from .reporting_v02 import _scan_strings_safe, validate_v02_report
+        from .reporting_v02 import validate_v02_comparison, validate_v02_report
 
         kind_v02 = data.get("kind")
         if kind_v02 == "unified_audit_report":
@@ -897,8 +897,7 @@ def validate_report_document(
         if kind_v02 == "audit_comparison":
             if "audit_comparison" not in allowed_kinds:
                 raise ScopeError("report document kind 'audit_comparison' is not permitted here")
-            _scan_strings_safe(data, "audit_comparison")
-            return data
+            return validate_v02_comparison(data)
         raise ScopeError("unsupported v0.2 report kind")
     sanitized = sanitize_report_data(data)
     if not isinstance(sanitized, dict):

@@ -76,9 +76,13 @@ class P14UnifiedPipelineTests(unittest.TestCase):
 
             all_rules = {g["primary_rule_id"] for g in report["groups"]}
             confirmed_rules = {g["primary_rule_id"] for g in report["groups"] if g["disposition"] == "confirmed"}
-            self.assertIn("JS-COR-001", confirmed_rules)
+            # Unqualified deterministic rules stay advisory pending independent calibration
+            self.assertEqual(confirmed_rules, set())
+            self.assertIn("JS-COR-001", all_rules)
             self.assertIn("JS-SEC-001", all_rules)
             self.assertIn("JS-ERR-001", all_rules)
+            # unreachable = 1 after return is not double-counted under JS-ABS-001 (and eval suppresses JS-ABS-001)
+            self.assertNotIn("JS-ABS-001", all_rules)
 
             props = report["proposals"]
             self.assertGreaterEqual(len(props), 3)
@@ -127,7 +131,7 @@ class P14UnifiedPipelineTests(unittest.TestCase):
                     {
                         "observation_id": "1" * 64,
                         "rule_id": "CTX-ARC-001",
-                        "opportunity_id": "2" * 64,
+                        "opportunity_id": base_report["coverage"]["rules"]["CTX-ARC-001"]["opportunity_ids"][0],
                         "proposed_severity": "moderate",
                         "confidence": "medium",
                         "decision": "accept",
@@ -147,10 +151,11 @@ class P14UnifiedPipelineTests(unittest.TestCase):
                 "coverage_claims": [],
             }
 
-            # Under verified_only: host contextual observation cannot add to confirmed score; deterministic COR stays confirmed
+            # Under verified_only: host contextual observation cannot add to confirmed score; uncalibrated JS-COR-001 stays advisory
             r_ver = run_unified_audit(inv, contextual_packet=valid_packet, trust_policy="verified_only")
             self.assertEqual(r_ver["assessment"]["confirmed_units_by_dimension"]["architecture_and_design"], 0)
-            self.assertEqual(r_ver["assessment"]["confirmed_units_by_dimension"]["correctness_and_reliability"], 1)
+            self.assertEqual(r_ver["assessment"]["confirmed_units_by_dimension"]["correctness_and_reliability"], 0)
+            self.assertIn("JS-COR-001", {g["primary_rule_id"] for g in r_ver["groups"]})
 
             # Under attested_review: attested units tracked separately and status stays PROVISIONAL
             r_att = run_unified_audit(inv, contextual_packet=valid_packet, trust_policy="attested_review")
@@ -201,14 +206,14 @@ class P14UnifiedPipelineTests(unittest.TestCase):
             cmp_pad = compare_audit_reports(r1, r2)
             self.assertEqual(cmp_pad["comparability"], "COMPARABLE")
             self.assertEqual(cmp_pad["paired_score"]["paired_delta"], "0.000000")
-            self.assertEqual(cmp_pad["transitions"]["counts"]["persisting"], 2)
+            self.assertEqual(cmp_pad["transitions"]["counts"]["persisting"], 1)
             self.assertEqual(cmp_pad["transitions"]["counts"]["resolved"], 0)
 
             cmp_lost = compare_audit_reports(r1, r3)
             self.assertEqual(cmp_lost["comparability"], "NONCOMPARABLE")
             self.assertIn("lost_ast_coverage", cmp_lost["noncomparable_reasons"])
             self.assertIsNone(cmp_lost["paired_score"])
-            self.assertEqual(cmp_lost["transitions"]["counts"]["unverified"], 2)
+            self.assertEqual(cmp_lost["transitions"]["counts"]["unverified"], 1)
             self.assertEqual(cmp_lost["transitions"]["counts"]["resolved"], 0)
 
     def test_a11_purposeful_exception_fixtures_not_penalized(self) -> None:
@@ -267,7 +272,7 @@ class P14UnifiedPipelineTests(unittest.TestCase):
                 self.assertEqual(rc_cmp, 0)
                 cmp_data = json.loads(out_cmp)
                 self.assertEqual(cmp_data["comparability"], "COMPARABLE")
-                self.assertEqual(cmp_data["transitions"]["counts"]["resolved"], 2)
+                self.assertEqual(cmp_data["transitions"]["counts"]["resolved"], 1)
 
                 rc_md, out_md = run_cli(["report", str(p1), "--format", "markdown"])
                 self.assertEqual(rc_md, 0)

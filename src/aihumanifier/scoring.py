@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import unicodedata
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from fractions import Fraction
 from functools import lru_cache
@@ -297,36 +298,52 @@ def file_score_distribution(file_scores: list[tuple[str, Fraction, bool]], exclu
     }
 
 
+_ECMA_LINE_TERMINATORS = frozenset({"\n", "\r", "\u2028", "\u2029"})
+_ECMA_WHITESPACE_EXACT = frozenset({"\t", "\v", "\f", " ", "\u00a0", "\ufeff"})
+
+
+def _is_ecma_whitespace(ch: str) -> bool:
+    return ch in _ECMA_WHITESPACE_EXACT or unicodedata.category(ch) == "Zs"
+
+
 def compute_eligible_sloc(source: bytes) -> int:
-    """Count physical lines containing at least one non-trivia JS token (excluding comments/whitespace)."""
-    n = len(source)
+    """Count physical lines containing at least one non-trivia JS token under ECMAScript whitespace/line-terminator rules."""
+    text = source.decode("utf-8", errors="replace")
+    n = len(text)
     i = 0
     line = 1
     token_lines: set[int] = set()
     state = "code"
-    quote = 0
+    quote = ""
     template_brace_depths: list[int] = []
     brace_depth = 0
     in_regex_class = False
     last_sig_char = ""
     last_ident = ""
 
+    def _advance_lt(pos: int) -> int:
+        if text[pos] == "\r" and pos + 1 < n and text[pos + 1] == "\n":
+            return pos + 2
+        return pos + 1
+
     while i < n:
-        ch = source[i]
-        nxt = source[i + 1] if i + 1 < n else -1
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
 
         if state == "line_comment":
-            if ch == 10:
+            if ch in _ECMA_LINE_TERMINATORS:
                 line += 1
                 state = "code"
-            i += 1
+                i = _advance_lt(i)
+            else:
+                i += 1
             continue
 
         if state == "block_comment":
-            if ch == 10:
+            if ch in _ECMA_LINE_TERMINATORS:
                 line += 1
-                i += 1
-            elif ch == 42 and nxt == 47:
+                i = _advance_lt(i)
+            elif ch == "*" and nxt == "/":
                 state = "code"
                 i += 2
             else:
@@ -335,14 +352,16 @@ def compute_eligible_sloc(source: bytes) -> int:
 
         if state == "string":
             token_lines.add(line)
-            if ch == 92:
-                if nxt == 10:
+            if ch == "\\":
+                if nxt in _ECMA_LINE_TERMINATORS:
                     line += 1
-                i += 2
-            elif ch == 10:
+                    i = _advance_lt(i + 1)
+                else:
+                    i += 2
+            elif ch in _ECMA_LINE_TERMINATORS:
                 line += 1
                 state = "code"
-                i += 1
+                i = _advance_lt(i)
             elif ch == quote:
                 state = "code"
                 last_sig_char = '"'
@@ -354,42 +373,44 @@ def compute_eligible_sloc(source: bytes) -> int:
 
         if state == "regex":
             token_lines.add(line)
-            if ch == 92:
+            if ch == "\\":
                 i += 2
-            elif ch == 91:  # [
+            elif ch == "[":
                 in_regex_class = True
                 i += 1
-            elif ch == 93:  # ]
+            elif ch == "]":
                 in_regex_class = False
                 i += 1
-            elif ch == 47 and not in_regex_class:  # /
+            elif ch == "/" and not in_regex_class:
                 state = "code"
                 last_sig_char = "/"
                 last_ident = ""
                 i += 1
-            elif ch == 10:
+            elif ch in _ECMA_LINE_TERMINATORS:
                 line += 1
                 state = "code"
-                i += 1
+                i = _advance_lt(i)
             else:
                 i += 1
             continue
 
         if state == "template":
             token_lines.add(line)
-            if ch == 92:
-                if nxt == 10:
+            if ch == "\\":
+                if nxt in _ECMA_LINE_TERMINATORS:
                     line += 1
-                i += 2
-            elif ch == 10:
+                    i = _advance_lt(i + 1)
+                else:
+                    i += 2
+            elif ch in _ECMA_LINE_TERMINATORS:
                 line += 1
-                i += 1
-            elif ch == 96:
+                i = _advance_lt(i)
+            elif ch == "`":
                 state = "code"
                 last_sig_char = "`"
                 last_ident = ""
                 i += 1
-            elif ch == 36 and nxt == 123:  # ${
+            elif ch == "$" and nxt == "{":
                 template_brace_depths.append(brace_depth)
                 brace_depth += 1
                 state = "code"
@@ -401,37 +422,37 @@ def compute_eligible_sloc(source: bytes) -> int:
             continue
 
         # state == "code"
-        if ch in (32, 9, 13, 12, 11):
-            i += 1
-            continue
-        if ch == 10:
+        if ch in _ECMA_LINE_TERMINATORS:
             line += 1
+            i = _advance_lt(i)
+            continue
+        if _is_ecma_whitespace(ch):
             i += 1
             continue
-        if ch == 47 and nxt == 47:
+        if ch == "/" and nxt == "/":
             state = "line_comment"
             i += 2
             continue
-        if ch == 47 and nxt == 42:
+        if ch == "/" and nxt == "*":
             state = "block_comment"
             i += 2
             continue
-        if ch == 35 and nxt == 33 and i == 0:  # shebang
+        if ch == "#" and nxt == "!" and i == 0:  # shebang
             state = "line_comment"
             i += 2
             continue
 
         token_lines.add(line)
-        if ch in (39, 34):
+        if ch in ("'", '"'):
             state = "string"
             quote = ch
             i += 1
             continue
-        if ch == 96:
+        if ch == "`":
             state = "template"
             i += 1
             continue
-        if ch == 47:  # / -> regex literal vs division
+        if ch == "/":  # regex literal vs division
             if not last_sig_char or last_sig_char in _REGEX_PREV_CHARS or last_ident in _REGEX_PREV_KEYWORDS:
                 state = "regex"
                 in_regex_class = False
@@ -441,13 +462,13 @@ def compute_eligible_sloc(source: bytes) -> int:
             last_ident = ""
             i += 1
             continue
-        if ch == 123:
+        if ch == "{":
             brace_depth += 1
             last_sig_char = "{"
             last_ident = ""
             i += 1
             continue
-        if ch == 125:
+        if ch == "}":
             brace_depth = max(0, brace_depth - 1)
             if template_brace_depths and brace_depth == template_brace_depths[-1]:
                 template_brace_depths.pop()
@@ -456,15 +477,15 @@ def compute_eligible_sloc(source: bytes) -> int:
             last_ident = ""
             i += 1
             continue
-        if (65 <= ch <= 90) or (97 <= ch <= 122) or ch in (95, 36):
+        if ch.isalpha() or ch in ("_", "$"):
             start = i
             i += 1
-            while i < n and ((65 <= source[i] <= 90) or (97 <= source[i] <= 122) or (48 <= source[i] <= 57) or source[i] in (95, 36)):
+            while i < n and (text[i].isalnum() or text[i] in ("_", "$")):
                 i += 1
-            last_ident = source[start:i].decode("ascii", errors="ignore")
+            last_ident = text[start:i]
             last_sig_char = "a"
             continue
-        last_sig_char = chr(ch) if ch < 128 else "a"
+        last_sig_char = ch if ord(ch) < 128 else "a"
         last_ident = ""
         i += 1
 

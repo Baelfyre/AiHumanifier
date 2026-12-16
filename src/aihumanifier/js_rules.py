@@ -23,7 +23,7 @@ _BRANCH_TYPES = frozenset(
 )
 _LOOP_TYPES = frozenset({"for_statement", "for_in_statement", "while_statement", "do_statement"})
 _TERMINATOR_TYPES = frozenset({"return_statement", "throw_statement", "break_statement", "continue_statement"})
-_HOISTED_OR_NON_EXEC = frozenset({"function_declaration", "comment", "empty_statement", "class_declaration"})
+_HOISTED_OR_NON_EXEC = frozenset({"function_declaration", "comment", "empty_statement"})
 _PURE_LITERAL_TYPES = frozenset({"number", "string", "template_string", "true", "false", "null", "undefined", "regex", "arrow_function", "function_expression"})
 _HTML_SINKS = frozenset({"innerHTML", "outerHTML"})
 MAX_FUNCTION_BRANCHES = 10
@@ -54,20 +54,50 @@ def _node_text(source: bytes, node: object) -> str:
     return source[node.start_byte : node.end_byte].decode("utf-8", errors="replace")  # type: ignore[attr-defined]
 
 
-def _scope_path_for(node: object, parent_map: dict[int, object], source: bytes) -> str:
-    parts: list[str] = []
-    cur = node
-    while cur is not None:
-        ntype = cur.type  # type: ignore[attr-defined]
+def _build_scope_labels(nodes: list[tuple[object, int, bool, object | None]], parent_map: dict[int, object], source: bytes) -> dict[int, str]:
+    """Assign collision-free offset-independent lexical scope labels keyed by AST node id."""
+    counts_by_parent: dict[int, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    labels: dict[int, str] = {}
+    for node, _depth, _tern, _parent in nodes:
+        ntype = node.type  # type: ignore[attr-defined]
         if ntype in _FUNCTION_TYPES or ntype == "class_declaration":
-            name_node = cur.child_by_field_name("name")  # type: ignore[attr-defined]
-            if name_node is not None:
-                parts.append(f"{ntype}:{_node_text(source, name_node)}")
-            else:
-                parts.append(f"{ntype}:anon")
+            name_node = node.child_by_field_name("name")  # type: ignore[attr-defined]
+            raw_name = _node_text(source, name_node) if name_node is not None else "anon"
+            base = f"{ntype}:{raw_name}"
+            pid = id(parent_map.get(id(node)))
+            ord_idx = counts_by_parent[pid][base]
+            counts_by_parent[pid][base] = ord_idx + 1
+            labels[id(node)] = f"{base}#{ord_idx}"
+    return labels
+
+
+def _scope_path_for(node: object, parent_map: dict[int, object], scope_labels: dict[int, str]) -> str:
+    parts: list[str] = []
+    cur: object | None = node
+    while cur is not None:
+        lbl = scope_labels.get(id(cur))
+        if lbl is not None:
+            parts.append(lbl)
         cur = parent_map.get(id(cur))
     parts.reverse()
     return "/".join(parts) if parts else "module"
+
+
+def extract_scope_spans(
+    unit: SourceUnit,
+    nodes: list[tuple[object, int, bool, object | None]],
+) -> list[tuple[int, int, str]]:
+    """Return AST lexical scope spans (start_byte, end_byte, scope_identity)."""
+    parent_map: dict[int, object] = {}
+    for node, _depth, _tern, parent in nodes:
+        if parent is not None:
+            parent_map[id(node)] = parent
+    scope_labels = _build_scope_labels(nodes, parent_map, unit.content)
+    spans: list[tuple[int, int, str]] = []
+    for node, _depth, _tern, _parent in nodes:
+        if id(node) in scope_labels:
+            spans.append((node.start_byte, node.end_byte, _scope_path_for(node, parent_map, scope_labels)))  # type: ignore[attr-defined]
+    return spans
 
 
 def _ancestor_kinds(node: object, parent_map: dict[int, object], limit: int = 4) -> tuple[str, ...]:
@@ -119,6 +149,7 @@ def _obs(
     rule_id: str,
     node: object,
     parent_map: dict[int, object],
+    scope_labels: dict[int, str],
     severity: str,
     disposition: str,
     confidence: str,
@@ -129,7 +160,7 @@ def _obs(
     cat = load_catalog()["_rules_by_id"][rule_id]
     start = node.start_byte  # type: ignore[attr-defined]
     end = node.end_byte  # type: ignore[attr-defined]
-    scope_id = _scope_path_for(node, parent_map, unit.content)
+    scope_id = _scope_path_for(node, parent_map, scope_labels)
     anc = _ancestor_kinds(node, parent_map)
     sig = _norm_sig(node) if not extra_sig else hashlib.sha256((_norm_sig(node) + ":" + extra_sig).encode("ascii")).hexdigest()
     return {
@@ -166,6 +197,8 @@ def evaluate_ast_rules(
     for node, _depth, _tern, parent in nodes:
         if parent is not None:
             parent_map[id(node)] = parent
+    scope_labels = _build_scope_labels(nodes, parent_map, unit.content)
+    catalog_rules = load_catalog()["_rules_by_id"]
 
     observations: list[dict[str, Any]] = []
     opps: dict[str, int] = defaultdict(int)
@@ -175,6 +208,7 @@ def evaluate_ast_rules(
 
     func_nodes: list[object] = []
     block_clone_buckets: dict[str, list[object]] = defaultdict(list)
+    unreachable_spans: list[tuple[int, int]] = []
     has_dynamic_scope = False
 
     for node, _depth, has_ternary_ancestor, _parent in nodes:
@@ -196,6 +230,7 @@ def evaluate_ast_rules(
                                 rule_id="JS-SEC-001",
                                 node=node,
                                 parent_map=parent_map,
+                                scope_labels=scope_labels,
                                 severity="informational",
                                 disposition="advisory",
                                 confidence="high",
@@ -214,6 +249,7 @@ def evaluate_ast_rules(
                                     rule_id="JS-SEC-001",
                                     node=node,
                                     parent_map=parent_map,
+                                    scope_labels=scope_labels,
                                     severity="informational",
                                     disposition="advisory",
                                     confidence="high",
@@ -234,6 +270,7 @@ def evaluate_ast_rules(
                             rule_id="JS-SEC-002",
                             node=node,
                             parent_map=parent_map,
+                            scope_labels=scope_labels,
                             severity="informational",
                             disposition="advisory",
                             confidence="medium",
@@ -252,6 +289,7 @@ def evaluate_ast_rules(
                             rule_id="JS-SEC-001",
                             node=node,
                             parent_map=parent_map,
+                            scope_labels=scope_labels,
                             severity="informational",
                             disposition="advisory",
                             confidence="high",
@@ -272,6 +310,7 @@ def evaluate_ast_rules(
                             rule_id="JS-SEC-002",
                             node=node,
                             parent_map=parent_map,
+                            scope_labels=scope_labels,
                             severity="informational",
                             disposition="advisory",
                             confidence="medium",
@@ -287,6 +326,7 @@ def evaluate_ast_rules(
                     rule_id="JS-COMPLEXITY-001",
                     node=node,
                     parent_map=parent_map,
+                    scope_labels=scope_labels,
                     severity="informational",
                     disposition="advisory",
                     confidence="high",
@@ -306,6 +346,7 @@ def evaluate_ast_rules(
                             rule_id="JS-ERR-001",
                             node=node,
                             parent_map=parent_map,
+                            scope_labels=scope_labels,
                             severity="informational",
                             disposition="advisory",
                             confidence="high",
@@ -314,23 +355,28 @@ def evaluate_ast_rules(
                         )
                     )
         if ntype == "statement_block":
-            # JS-COR-001: direct unreachable executable statement after unconditional return/throw
+            # JS-COR-001: direct unreachable executable statement after unconditional return/throw/break/continue
             terminated = False
             named = [c for c in node.named_children if c.type != "comment"]  # type: ignore[attr-defined]
+            cor_disp = str(catalog_rules["JS-COR-001"].get("default_disposition", "advisory"))
             for child in named:
                 if terminated:
                     if child.type in _HOISTED_OR_NON_EXEC:
                         continue
                     if child.type == "variable_declaration":
-                        continue  # var is hoisted
+                        declarators = [d for d in child.named_children if d.type == "variable_declarator"]
+                        if all(d.child_by_field_name("value") is None for d in declarators):
+                            continue  # bare hoisted var binding without initializer
+                    unreachable_spans.append((child.start_byte, node.end_byte))
                     observations.append(
                         _obs(
                             unit=unit,
                             rule_id="JS-COR-001",
                             node=child,
                             parent_map=parent_map,
+                            scope_labels=scope_labels,
                             severity="minor",
-                            disposition="confirmed",
+                            disposition=cor_disp,
                             confidence="high",
                             reason_code="UNREACHABLE_STATEMENT_PROVEN",
                             facts=[{"fact_code": "UNREACHABLE_AFTER_TERMINATOR", "value": True}, {"fact_code": "HOISTING_EXCLUDED", "value": True}],
@@ -355,6 +401,7 @@ def evaluate_ast_rules(
                             rule_id="JS-REDUNDANCY-001",
                             node=grp[1],
                             parent_map=parent_map,
+                            scope_labels=scope_labels,
                             severity="informational",
                             disposition="advisory",
                             confidence="high",
@@ -380,6 +427,7 @@ def evaluate_ast_rules(
                     rule_id="JS-RED-002",
                     node=grp[0],
                     parent_map=parent_map,
+                    scope_labels=scope_labels,
                     severity="informational",
                     disposition="advisory",
                     confidence="medium",
@@ -451,6 +499,7 @@ def evaluate_ast_rules(
                     rule_id="JS-CMP-002",
                     node=fn,
                     parent_map=parent_map,
+                    scope_labels=scope_labels,
                     severity="informational",
                     disposition="advisory",
                     confidence="high",
@@ -468,6 +517,7 @@ def evaluate_ast_rules(
                     rule_id="JS-EFF-001",
                     node=aw,
                     parent_map=parent_map,
+                    scope_labels=scope_labels,
                     severity="informational",
                     disposition="advisory",
                     confidence="high",
@@ -482,6 +532,7 @@ def evaluate_ast_rules(
                     rule_id="JS-IDI-001",
                     node=fn,
                     parent_map=parent_map,
+                    scope_labels=scope_labels,
                     severity="informational",
                     disposition="advisory",
                     confidence="high",
@@ -489,10 +540,13 @@ def evaluate_ast_rules(
                     facts=[{"fact_code": "AST_NODE_CONFIRMED", "value": True}],
                 )
             )
+        abs_disp = str(catalog_rules["JS-ABS-001"].get("default_disposition", "advisory"))
         if not has_dynamic_scope:
             for var_name, _nm_node, decl_node in local_decls:
                 if var_name.startswith("_"):
                     continue
+                if any(us <= decl_node.start_byte and decl_node.end_byte <= ue for us, ue in unreachable_spans):
+                    continue  # Unreachable declaration is already represented by JS-COR-001 (single root cause)
                 # Identifier appears once (only at its own declaration)
                 if ident_uses.get(var_name, 0) == 1:
                     observations.append(
@@ -501,8 +555,9 @@ def evaluate_ast_rules(
                             rule_id="JS-ABS-001",
                             node=decl_node,
                             parent_map=parent_map,
+                            scope_labels=scope_labels,
                             severity="minor",
-                            disposition="confirmed",
+                            disposition=abs_disp,
                             confidence="high",
                             reason_code="UNUSED_LOCAL_BINDING_PROVEN",
                             facts=[

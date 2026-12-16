@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -11,9 +13,9 @@ from typing import Any
 from .contracts import InventoryResult
 from .errors import InputError, ScopeError
 from .js_rules import load_catalog
-from .reporting import MAX_REPORT_BYTES, load_json_file, parse_strict_json_object
+from .reporting import MAX_REPORT_BYTES, parse_strict_json_object
 from .scoring import load_rubric
-from .security import has_secret_indicator, safe_repo_path
+from .security import _any_reparse_component, has_secret_indicator, is_reparse_or_symlink, safe_repo_path
 
 _HEX_COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -57,19 +59,61 @@ _CONFIDENCES = frozenset({"low", "medium", "high"})
 _COV_STATUSES = frozenset({"assessed", "not_applicable", "not_assessed", "inconclusive", "disputed"})
 
 
+def _is_utf8_char_boundary(buf: bytes, offset: int) -> bool:
+    return offset == 0 or offset == len(buf) or (buf[offset] & 0xC0) != 0x80
+
+
+def _resolve_scope_identity(
+    path: str,
+    start_byte: int,
+    end_byte: int,
+    scope_spans_by_path: dict[str, list[tuple[int, int, str]]] | None,
+) -> str:
+    spans = (scope_spans_by_path or {}).get(path, ())
+    best_span: tuple[int, str] | None = None
+    for s_start, s_end, scope_id in spans:
+        if s_start <= start_byte and end_byte <= s_end:
+            width = s_end - s_start
+            if best_span is None or width < best_span[0]:
+                best_span = (width, scope_id)
+    return best_span[1] if best_span is not None else f"module:{path}"
+
+
 def load_contextual_packet_source(source: str) -> dict[str, Any]:
-    """Load contextual packet from explicit file path or bounded stdin ('-')."""
+    """Load contextual packet from explicit file path or bounded stdin ('-') reading at most MAX_REPORT_BYTES + 1."""
     if source == "-":
         raw = sys.stdin.buffer.read(MAX_REPORT_BYTES + 1)
         if len(raw) > MAX_REPORT_BYTES:
-            raise InputError("contextual input exceeds bounded size limit")
+            raise ScopeError(f"contextual input exceeds the {MAX_REPORT_BYTES}-byte limit")
         if has_secret_indicator(raw):
             raise InputError("contextual input contains secret indicators")
-        return parse_strict_json_object(raw.decode("utf-8", errors="strict"))
-    raw_bytes = Path(source).read_bytes() if Path(source).is_file() else b""
-    if raw_bytes and has_secret_indicator(raw_bytes):
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise InputError("contextual input is not valid UTF-8 JSON") from exc
+        return parse_strict_json_object(text, max_bytes=MAX_REPORT_BYTES)
+
+    raw_path = Path(source).expanduser()
+    abs_path = Path(os.path.abspath(os.fspath(raw_path)))
+    if is_reparse_or_symlink(raw_path) or _any_reparse_component(abs_path):
+        raise InputError("contextual input cannot be or traverse a symbolic link or reparse point")
+    candidate = raw_path.resolve(strict=True)
+    st = candidate.stat()
+    if not stat.S_ISREG(st.st_mode):
+        raise InputError("contextual input must be a regular JSON file")
+    if st.st_size > MAX_REPORT_BYTES:
+        raise ScopeError(f"input exceeds the {MAX_REPORT_BYTES}-byte limit")
+    with candidate.open("rb") as stream:
+        raw = stream.read(MAX_REPORT_BYTES + 1)
+    if len(raw) > MAX_REPORT_BYTES:
+        raise ScopeError(f"input exceeds the {MAX_REPORT_BYTES}-byte limit")
+    if has_secret_indicator(raw):
         raise InputError("contextual input contains secret indicators")
-    return load_json_file(source, max_bytes=MAX_REPORT_BYTES)
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise InputError("input is not valid UTF-8 JSON") from exc
+    return parse_strict_json_object(text, max_bytes=MAX_REPORT_BYTES)
 
 
 def validate_contextual_packet(
@@ -80,7 +124,9 @@ def validate_contextual_packet(
     deterministic_result_id: str,
     existing_observation_ids: set[str],
     trust_policy: str = "verified_only",
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    known_opportunities: dict[str, str] | None = None,
+    scope_spans_by_path: dict[str, list[tuple[int, int, str]]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Validate structure, snapshot binding, source anchors, catalog codes, and trust policy."""
     if trust_policy not in {"verified_only", "attested_review"}:
         raise InputError("invalid trust_policy")
@@ -130,7 +176,8 @@ def validate_contextual_packet(
     if not isinstance(raw_cov, list) or len(raw_cov) > 10000:
         raise InputError("invalid coverage_claims list in contextual packet")
 
-    parsed_obs: list[dict[str, Any]] = []
+    standalone_obs: list[dict[str, Any]] = []
+    observation_decisions: list[dict[str, Any]] = []
     seen_obs_ids: set[str] = set()
     for obs in raw_obs:
         if not isinstance(obs, dict):
@@ -146,8 +193,12 @@ def validate_contextual_packet(
         rid = obs["rule_id"]
         if rid not in rules_by_id:
             raise InputError(f"unknown catalog rule_id {rid!r}")
-        if not isinstance(obs["opportunity_id"], str) or not _HEX64_RE.fullmatch(obs["opportunity_id"]):
+        opp_id = obs["opportunity_id"]
+        if not isinstance(opp_id, str) or not _HEX64_RE.fullmatch(opp_id):
             raise InputError("invalid opportunity_id")
+        if known_opportunities is not None:
+            if opp_id not in known_opportunities or known_opportunities[opp_id] != rid:
+                raise InputError("observation opportunity_id is unknown or mismatched for rule_id")
         if obs["proposed_severity"] not in valid_sevs:
             raise InputError("invalid proposed_severity")
         if obs["confidence"] not in _CONFIDENCES:
@@ -186,6 +237,12 @@ def validate_contextual_packet(
             sb, eb = anc["start_byte"], anc["end_byte"]
             if type(sb) is not int or type(eb) is not int or not (0 <= sb < eb <= unit.byte_count):
                 raise InputError("anchor byte span is invalid or inverted")
+            if not _is_utf8_char_boundary(unit.content, sb) or not _is_utf8_char_boundary(unit.content, eb):
+                raise InputError("anchor byte span splits a UTF-8 code point")
+            try:
+                unit.content[sb:eb].decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise InputError("anchor byte span does not slice valid UTF-8") from exc
             validated_anchors.append(
                 {
                     "path": norm_path,
@@ -232,47 +289,64 @@ def validate_contextual_packet(
             disp = "inconclusive"
             basis = "reviewer_attested"
 
-        parsed_obs.append(
-            {
-                "observation_id": oid,
-                "rule_id": rid,
-                "rule_version": rule["version"],
-                "ucqt_family": rule["ucqt_family"],
-                "severity": obs["proposed_severity"],
-                "proposed_severity": obs["proposed_severity"],
-                "disposition": disp,
-                "decision": obs["decision"],
-                "confidence": obs["confidence"],
-                "confirmation_basis": basis,
-                "evidence_kind": "contextual_packet",
-                "reason_code": obs["reason_code"],
-                "action_code": obs["action_code"] or rule["action_code"],
-                "principles": list(rule.get("principles", [])),
-                "path": primary_anc["path"],
-                "source_sha256": primary_anc["source_sha256"],
-                "start_byte": primary_anc["start_byte"],
-                "end_byte": primary_anc["end_byte"],
-                "start_line": primary_anc["start_line"],
-                "end_line": primary_anc["end_line"],
-                "scope_identity": f"ctx:{primary_anc['path']}",
-                "ancestor_kinds": ["contextual"],
-                "normalized_signature": oid,
-                "facts": facts,
-                "existing_observation_refs": refs,
-                "reviewer_id": rev["reviewer_id"],
-            }
+        scope_identity = _resolve_scope_identity(
+            primary_anc["path"],
+            primary_anc["start_byte"],
+            primary_anc["end_byte"],
+            scope_spans_by_path,
         )
+        entry = {
+            "observation_id": oid,
+            "rule_id": rid,
+            "rule_version": rule["version"],
+            "ucqt_family": rule["ucqt_family"],
+            "severity": obs["proposed_severity"],
+            "proposed_severity": obs["proposed_severity"],
+            "disposition": disp,
+            "decision": obs["decision"],
+            "confidence": obs["confidence"],
+            "confirmation_basis": basis,
+            "evidence_kind": "contextual_packet",
+            "reason_code": obs["reason_code"],
+            "action_code": obs["action_code"] or rule["action_code"],
+            "principles": list(rule.get("principles", [])),
+            "path": primary_anc["path"],
+            "source_sha256": primary_anc["source_sha256"],
+            "start_byte": primary_anc["start_byte"],
+            "end_byte": primary_anc["end_byte"],
+            "start_line": primary_anc["start_line"],
+            "end_line": primary_anc["end_line"],
+            "scope_identity": scope_identity,
+            "ancestor_kinds": ["contextual"],
+            "normalized_signature": oid,
+            "facts": facts,
+            "existing_observation_refs": refs,
+            "reviewer_id": rev["reviewer_id"],
+        }
+        if refs:
+            observation_decisions.append(entry)
+        else:
+            standalone_obs.append(entry)
 
+    known_obs_for_claims = existing_observation_ids | seen_obs_ids
     parsed_cov: list[dict[str, Any]] = []
     for claim in raw_cov:
         if not isinstance(claim, dict) or set(claim) != _ALLOWED_COV:
             raise InputError("invalid coverage_claim keys")
-        if not isinstance(claim["opportunity_id"], str) or not _HEX64_RE.fullmatch(claim["opportunity_id"]):
+        opp_id = claim["opportunity_id"]
+        if not isinstance(opp_id, str) or not _HEX64_RE.fullmatch(opp_id):
             raise InputError("invalid coverage_claim opportunity_id")
+        if known_opportunities is not None and opp_id not in known_opportunities:
+            raise InputError("coverage_claim references unknown opportunity_id")
         if claim["status"] not in _COV_STATUSES:
             raise InputError("invalid coverage_claim status")
         if claim["reason_code"] not in valid_reasons:
             raise InputError("unknown coverage_claim reason_code")
+        orefs = claim["observation_refs"]
+        if not isinstance(orefs, list) or len(orefs) > 64 or any(
+            not isinstance(r, str) or r not in known_obs_for_claims for r in orefs
+        ):
+            raise InputError("coverage_claim observation_refs references unknown observation")
         parsed_cov.append(dict(claim))
 
-    return parsed_obs, parsed_cov, dict(rev)
+    return standalone_obs, observation_decisions, parsed_cov, dict(rev)

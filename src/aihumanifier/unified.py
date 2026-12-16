@@ -114,6 +114,7 @@ def run_unified_audit(
     file_parse_status: dict[str, str] = {}
     file_sloc_by_path: dict[str, int] = {}
     ast_spans_by_path: dict[str, list[tuple[int, int, str]]] = {}
+    scope_spans_by_path: dict[str, list[tuple[int, int, str]]] = {}
     raw_det_observations: list[dict[str, Any]] = []
     opportunity_totals: dict[str, int] = defaultdict(int)
     ast_parsed_bytes = 0
@@ -126,15 +127,19 @@ def run_unified_audit(
         file_sloc_by_path[unit.path] = sloc
 
         top_spans: list[tuple[int, int, str]] = []
+        sc_spans: list[tuple[int, int, str]] = []
         parse_summary, _legacy_ast_findings, p14_obs, p14_opps = analyze_javascript_ast_unified(
             unit,
             top_level_spans=top_spans,
+            scope_spans=sc_spans,
         )
         file_parse_status[unit.path] = parse_summary.status
         if parse_summary.status == "ok":
             ast_parsed_bytes += unit.byte_count
             if top_spans:
                 ast_spans_by_path[unit.path] = top_spans
+            if sc_spans:
+                scope_spans_by_path[unit.path] = sc_spans
             raw_det_observations.extend(p14_obs)
             for rid, count in p14_opps.items():
                 opportunity_totals[rid] += int(count)
@@ -172,29 +177,56 @@ def run_unified_audit(
         }
     )
 
+    known_opportunities: dict[str, str] = {}
+    contextual_opps_by_rule: dict[str, list[str]] = defaultdict(list)
+    for rule in catalog["rules"]:
+        rid = rule["id"]
+        if "contextual" in set(rule.get("capabilities", [])) and rule.get("status", "active") != "deferred":
+            for unit in inventory.units:
+                oid = canonical_digest({"v": "opp-v1", "snapshot_id": snapshot_id, "rule_id": rid, "path": unit.path})
+                known_opportunities[oid] = rid
+                contextual_opps_by_rule[rid].append(oid)
+            scope_oid = canonical_digest({"v": "opp-v1", "snapshot_id": snapshot_id, "rule_id": rid, "path": "*"})
+            known_opportunities[scope_oid] = rid
+            contextual_opps_by_rule[rid].append(scope_oid)
+
     contextual_summary: dict[str, Any] = {
         "provided": False,
         "trust_policy": trust_policy,
         "criteria_assessed": [],
+        "coverage_claims_count": 0,
     }
     combined_raw_obs = list(raw_det_observations)
     contextual_decisions: list[dict[str, Any]] = []
+    assessed_ctx_rules: set[str] = set()
+    ctx_claims_by_rule: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
     if contextual_packet is not None:
         existing_ids = {o["observation_id"] for o in det_observations}
-        ctx_obs, ctx_decisions, ctx_meta = validate_contextual_packet(
+        ctx_obs, ctx_decisions, ctx_claims, ctx_meta = validate_contextual_packet(
             contextual_packet,
             inventory=inventory,
             snapshot_id=snapshot_id,
             deterministic_result_id=deterministic_result_id,
             existing_observation_ids=existing_ids,
             trust_policy=trust_policy,
+            known_opportunities=known_opportunities,
+            scope_spans_by_path=scope_spans_by_path,
         )
         combined_raw_obs.extend(ctx_obs)
         contextual_decisions.extend(ctx_decisions)
+        for o in ctx_obs:
+            assessed_ctx_rules.add(o["rule_id"])
+        for cl in ctx_claims:
+            cl_rid = known_opportunities[cl["opportunity_id"]]
+            ctx_claims_by_rule[cl_rid].append(cl)
+            if cl["status"] in {"assessed", "not_applicable"}:
+                assessed_ctx_rules.add(cl_rid)
         contextual_summary = {
             "provided": True,
             "trust_policy": trust_policy,
+            "criteria_assessed": sorted(assessed_ctx_rules),
+            "coverage_claims_count": len(ctx_claims),
             **ctx_meta,
         }
 
@@ -206,7 +238,6 @@ def run_unified_audit(
     )
 
     all_files_ast_ok = bool(inventory.units) and all(st == "ok" for st in file_parse_status.values())
-    assessed_ctx_rules = set(contextual_summary.get("criteria_assessed", []))
     rule_coverage: dict[str, dict[str, Any]] = {}
     incomplete_dimensions: set[str] = set()
     incomplete_reasons: list[str] = []
@@ -225,16 +256,19 @@ def run_unified_audit(
             }
             incomplete_dimensions.add(dim)
         elif "contextual" in caps:
+            opp_ids = contextual_opps_by_rule.get(rid, [])
             if rid in assessed_ctx_rules:
                 rule_coverage[rid] = {
                     "status": "assessed",
-                    "opportunities": None,
+                    "opportunities": len(opp_ids),
+                    "opportunity_ids": opp_ids,
                     "reason": "contextual_packet_supplied",
                 }
             else:
                 rule_coverage[rid] = {
                     "status": "not_assessed",
-                    "opportunities": None,
+                    "opportunities": len(opp_ids),
+                    "opportunity_ids": opp_ids,
                     "reason": "contextual_input_not_provided",
                 }
                 incomplete_dimensions.add(dim)
