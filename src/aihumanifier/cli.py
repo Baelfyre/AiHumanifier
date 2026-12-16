@@ -161,7 +161,7 @@ def _analysis_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--contextual-input",
         default=None,
-        help="optional local contextual review packet JSON path or '-' for stdin (requires --schema-version 0.2)",
+        help="optional contextual review packet JSON via stdin '-' (requires --schema-version 0.2)",
     )
     parser.add_argument(
         "--trust-policy",
@@ -218,10 +218,14 @@ def _run(args: argparse.Namespace, deadline: float | None = None) -> int:
 
     if args.command in {"audit", "analyze", "critique", "refine"}:
         active_deadline = time.monotonic() + AUDIT_TIMEOUT_SECONDS if deadline is None else deadline
-        commit_id = _resolve_target_commit(args, active_deadline)
         schema_ver = getattr(args, "schema_version", "0.1")
-        if schema_ver == "0.1" and getattr(args, "contextual_input", None) is not None:
-            raise InputError("--contextual-input requires --schema-version 0.2")
+        ctx_src = getattr(args, "contextual_input", None)
+        if ctx_src is not None:
+            if schema_ver == "0.1":
+                raise InputError("--contextual-input requires --schema-version 0.2")
+            if ctx_src != "-":
+                raise InputError("contextual input only supports stdin ('-'); file paths are not permitted")
+        commit_id = _resolve_target_commit(args, active_deadline)
         if schema_ver == "0.2":
             unified = _unified_report(args, commit_id, active_deadline)
             if args.command == "critique":

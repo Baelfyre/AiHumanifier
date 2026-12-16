@@ -201,28 +201,38 @@ class P14R1RemediationTests(unittest.TestCase):
         self.assertNotIn("<script", md)
 
     def test_sec_p14_004_contextual_reader_never_reads_past_cap_plus_one_or_through_reparse(self) -> None:
+        import io
+        import sys
+
         with tempfile.TemporaryDirectory() as td:
             big = Path(td) / "oversized.json"
             big.write_bytes(b" " * (5 * 1024 * 1024))
-            read_sizes: list[int] = []
-            orig_open = Path.open
 
-            def spy_open(self, *args, **kwargs):
-                handle = orig_open(self, *args, **kwargs)
-                if self == big.resolve():
-                    orig_read = handle.read
+            def forbid_open(*args, **kwargs):
+                raise AssertionError("contextual loader must not open file paths")
 
-                    def bounded_spy(size=-1):
-                        read_sizes.append(size)
-                        return orig_read(size)
-
-                    handle.read = bounded_spy  # type: ignore[method-assign]
-                return handle
-
-            with patch.object(Path, "open", spy_open):
-                with self.assertRaises(ScopeError):
+            with patch.object(Path, "open", forbid_open):
+                with self.assertRaises(InputError):
                     load_contextual_packet_source(str(big))
-            self.assertTrue(all(0 <= s <= MAX_REPORT_BYTES + 1 for s in read_sizes))
+
+        read_sizes: list[int] = []
+
+        class _SpyBuffer:
+            def __init__(self, data: bytes) -> None:
+                self._buf = io.BytesIO(data)
+
+            def read(self, size: int = -1) -> bytes:
+                read_sizes.append(size)
+                return self._buf.read(size)
+
+        class _SpyStdin:
+            def __init__(self, data: bytes) -> None:
+                self.buffer = _SpyBuffer(data)
+
+        with patch.object(sys, "stdin", _SpyStdin(b" " * (5 * 1024 * 1024))):
+            with self.assertRaises(ScopeError):
+                load_contextual_packet_source("-")
+        self.assertEqual(read_sizes, [MAX_REPORT_BYTES + 1])
 
     def test_sec_p14_005_coverage_claims_routed_safely_and_validated_against_known_opportunities(self) -> None:
         code = b"export function ok(x) { return x + 1; }\n"

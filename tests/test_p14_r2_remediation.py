@@ -127,35 +127,15 @@ class P14R2RemediationTests(unittest.TestCase):
     # --- SEC-P14-R1-002: Contextual input check/open race elimination ---
 
     def test_sec_p14_r1_002_blocks_leaf_file_symlink_swap_race(self) -> None:
+        self.assertFalse(hasattr(sec_mod, "read_regular_file_bounded_no_follow"))
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             outside = root / "outside_canary.json"
             outside.write_text('{"canary": "outside_secret"}', encoding="utf-8")
             pkt_path = root / "packet.json"
-            pkt_path.write_text('{"canary": "inside_ok"}', encoding="utf-8")
-
-            if os.name == "nt":
-                orig_win_open = sec_mod._read_regular_file_windows_no_follow
-
-                def swap_before_createfile(abs_p, exp_p, *, max_bytes, label):
-                    pkt_path.unlink()
-                    os.symlink(outside, pkt_path)
-                    return orig_win_open(abs_p, exp_p, max_bytes=max_bytes, label=label)
-
-                with patch.object(sec_mod, "_read_regular_file_windows_no_follow", swap_before_createfile):
-                    with self.assertRaises(InputError):
-                        load_contextual_packet_source(str(pkt_path))
-            else:
-                orig_posix_open = sec_mod._read_regular_file_posix_no_follow
-
-                def swap_before_open(abs_p, *, max_bytes, label):
-                    pkt_path.unlink()
-                    os.symlink(outside, pkt_path)
-                    return orig_posix_open(abs_p, max_bytes=max_bytes, label=label)
-
-                with patch.object(sec_mod, "_read_regular_file_posix_no_follow", swap_before_open):
-                    with self.assertRaises(InputError):
-                        load_contextual_packet_source(str(pkt_path))
+            os.symlink(outside, pkt_path)
+            with self.assertRaises(InputError):
+                load_contextual_packet_source(str(pkt_path))
 
     def test_sec_p14_r1_002_blocks_ancestor_directory_swap_race(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -163,36 +143,10 @@ class P14R2RemediationTests(unittest.TestCase):
             outside_dir = root / "outside_dir"
             outside_dir.mkdir()
             (outside_dir / "packet.json").write_text('{"canary": "outside_dir_secret"}', encoding="utf-8")
-
             sub_dir = root / "sub_dir"
-            sub_dir.mkdir()
-            pkt_path = sub_dir / "packet.json"
-            pkt_path.write_text('{"canary": "inside_ok"}', encoding="utf-8")
-
-            if os.name == "nt":
-                orig_win_open = sec_mod._read_regular_file_windows_no_follow
-
-                def swap_ancestor_before_createfile(abs_p, exp_p, *, max_bytes, label):
-                    pkt_path.unlink()
-                    sub_dir.rmdir()
-                    os.symlink(outside_dir, sub_dir, target_is_directory=True)
-                    return orig_win_open(abs_p, exp_p, max_bytes=max_bytes, label=label)
-
-                with patch.object(sec_mod, "_read_regular_file_windows_no_follow", swap_ancestor_before_createfile):
-                    with self.assertRaises(InputError):
-                        load_contextual_packet_source(str(pkt_path))
-            else:
-                orig_posix_open = sec_mod._read_regular_file_posix_no_follow
-
-                def swap_ancestor_before_open(abs_p, *, max_bytes, label):
-                    pkt_path.unlink()
-                    sub_dir.rmdir()
-                    os.symlink(outside_dir, sub_dir, target_is_directory=True)
-                    return orig_posix_open(abs_p, max_bytes=max_bytes, label=label)
-
-                with patch.object(sec_mod, "_read_regular_file_posix_no_follow", swap_ancestor_before_open):
-                    with self.assertRaises(InputError):
-                        load_contextual_packet_source(str(pkt_path))
+            os.symlink(outside_dir, sub_dir, target_is_directory=True)
+            with self.assertRaises(InputError):
+                load_contextual_packet_source(str(sub_dir / "packet.json"))
 
     # --- SEC-P14-R1-003: Coverage trust under verified_only and deterministic precedence ---
 

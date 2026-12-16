@@ -651,6 +651,49 @@ def validate_v02_report(
             _req_pat(obs["reviewer_id"], _REVIEWER_ID_RE, f"observations[{idx}].reviewer_id")
         obs_by_id[oid] = obs
 
+    # 5b. Evidence-derived contextual trust state and coverage consistency (P14-R2-SUPP-003)
+    locally_verified_ctx_rules = {
+        obs["rule_id"]
+        for obs in obs_by_id.values()
+        if "contextual" in set(rules_by_id[obs["rule_id"]].get("capabilities", []))
+        and obs["confirmation_basis"] in {"deterministic_observation", "locally_verified"}
+    }
+    expected_verified_criteria: list[str] = []
+    expected_attested_criteria: list[str] = []
+    expected_inc_dims: set[str] = set()
+    for crid, cinfo in sorted(cov["rules"].items()):
+        caps = set(rules_by_id[crid].get("capabilities", []))
+        if cinfo["status"] == "not_assessed":
+            expected_inc_dims.add(dim_by_family[rules_by_id[crid]["ucqt_family"]])
+        if "contextual" in caps:
+            if cinfo["status"] == "assessed":
+                if crid not in locally_verified_ctx_rules:
+                    raise InputError(
+                        f"contextual rule '{crid}' marked assessed without locally verified observations"
+                    )
+                if cinfo["reason"] != "contextual_packet_supplied":
+                    raise InputError(f"contextual rule '{crid}' assessed with invalid reason '{cinfo['reason']}'")
+                expected_verified_criteria.append(crid)
+            elif cinfo["reason"] == "contextual_attested_unverified":
+                if cinfo["status"] != "not_assessed":
+                    raise InputError(f"attested unverified contextual rule '{crid}' must remain not_assessed")
+                expected_attested_criteria.append(crid)
+
+    if set(expected_verified_criteria) & set(expected_attested_criteria):
+        raise InputError("verified_criteria and attested_criteria must be disjoint")
+    if sorted(ctx_cov["criteria_assessed"]) != expected_verified_criteria:
+        raise InputError("forged or mismatched coverage.contextual.criteria_assessed")
+    if "verified_criteria" in ctx_cov and sorted(ctx_cov["verified_criteria"]) != expected_verified_criteria:
+        raise InputError("forged or mismatched coverage.contextual.verified_criteria")
+    if "attested_criteria" in ctx_cov and sorted(ctx_cov["attested_criteria"]) != expected_attested_criteria:
+        raise InputError("forged or mismatched coverage.contextual.attested_criteria")
+    if not ctx_cov["provided"] and (
+        expected_verified_criteria or expected_attested_criteria or ctx_cov.get("coverage_claims_count", 0) != 0
+    ):
+        raise InputError("coverage.contextual.provided=false contradicts contextual criteria or claims")
+    if set(cov["incomplete_dimensions"]) != expected_inc_dims:
+        raise InputError("forged or mismatched coverage.incomplete_dimensions")
+
     # 6. Groups + Scoring Consistency (SEC-P14-001)
     if not isinstance(obj["groups"], list):
         raise InputError("report.groups must be a list")

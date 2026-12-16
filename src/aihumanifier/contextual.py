@@ -3,11 +3,8 @@
 
 from __future__ import annotations
 
-import os
 import re
-import stat
 import sys
-from pathlib import Path
 from typing import Any
 
 from .contracts import InventoryResult
@@ -15,7 +12,7 @@ from .errors import InputError, ScopeError
 from .js_rules import load_catalog
 from .reporting import MAX_REPORT_BYTES, parse_strict_json_object
 from .scoring import load_rubric
-from .security import has_secret_indicator, read_regular_file_bounded_no_follow, safe_repo_path
+from .security import has_secret_indicator, safe_repo_path
 
 _HEX_COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -80,30 +77,21 @@ def _resolve_scope_identity(
 
 
 def load_contextual_packet_source(source: str) -> dict[str, Any]:
-    """Load contextual packet from explicit file path or bounded stdin ('-') reading at most MAX_REPORT_BYTES + 1."""
-    if source == "-":
-        raw = sys.stdin.buffer.read(MAX_REPORT_BYTES + 1)
-        if len(raw) > MAX_REPORT_BYTES:
-            raise ScopeError(f"contextual input exceeds the {MAX_REPORT_BYTES}-byte limit")
-        if has_secret_indicator(raw):
-            raise InputError("contextual input contains secret indicators")
-        try:
-            text = raw.decode("utf-8", errors="strict")
-        except UnicodeDecodeError as exc:
-            raise InputError("contextual input is not valid UTF-8 JSON") from exc
-        return parse_strict_json_object(text, max_bytes=MAX_REPORT_BYTES)
+    """Load contextual packet exclusively from bounded stdin ('-') reading at most MAX_REPORT_BYTES + 1."""
+    if source != "-":
+        raise InputError("contextual input only supports stdin ('-'); file paths are not permitted")
 
-    raw = read_regular_file_bounded_no_follow(
-        source,
-        max_bytes=MAX_REPORT_BYTES,
-        label="contextual input",
-    )
+    raw = sys.stdin.buffer.read(MAX_REPORT_BYTES + 1)
+    if len(raw) > MAX_REPORT_BYTES:
+        raise ScopeError(f"contextual input exceeds the {MAX_REPORT_BYTES}-byte limit")
+    if not raw.strip():
+        raise InputError("contextual input stdin is empty or incomplete")
     if has_secret_indicator(raw):
         raise InputError("contextual input contains secret indicators")
     try:
         text = raw.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
-        raise InputError("input is not valid UTF-8 JSON") from exc
+        raise InputError("contextual input is not valid UTF-8 JSON") from exc
     return parse_strict_json_object(text, max_bytes=MAX_REPORT_BYTES)
 
 
