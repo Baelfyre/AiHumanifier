@@ -205,3 +205,128 @@ class P14R3RemediationTests(unittest.TestCase):
         forged_provided["coverage"]["contextual"]["provided"] = False
         with self.assertRaises(InputError):
             validate_v02_report(forged_provided, imported=True)
+
+    def test_doc_p14_r3_001_docs_match_stdin_only_and_host_timeout_contract(self) -> None:
+        doc_paths = (
+            REPO_ROOT / "README.md",
+            REPO_ROOT / "SKILL.md",
+            REPO_ROOT / "skills" / "aihumanifier" / "SKILL.md",
+        )
+        for doc_path in doc_paths:
+            text = doc_path.read_text(encoding="utf-8")
+            lower = text.lower()
+            self.assertNotIn("--contextual-input packet.json", text, msg=str(doc_path))
+            self.assertNotIn("--contextual-input <path|->", text, msg=str(doc_path))
+            self.assertIn("--contextual-input -", text, msg=str(doc_path))
+            self.assertIn("subprocess.run", text, msg=str(doc_path))
+            self.assertIn("timeout=", text, msg=str(doc_path))
+            self.assertIn("close stdin", lower, msg=str(doc_path))
+            self.assertIn("windows", lower, msg=str(doc_path))
+            self.assertIn("cooperative", lower, msg=str(doc_path))
+
+    def test_avail_p14_r3_002_host_subprocess_finite_stdin_and_stalled_timeout(self) -> None:
+        env = os.environ.copy()
+        env["PYTHONPATH"] = os.fspath(REPO_ROOT / "src") + os.pathsep + os.fspath(REPO_ROOT)
+        env["GIT_CONFIG_GLOBAL"] = "NUL" if os.name == "nt" else "/dev/null"
+        env["GIT_CONFIG_SYSTEM"] = "NUL" if os.name == "nt" else "/dev/null"
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+        with tempfile.TemporaryDirectory(prefix="aihumanifier-r3-closure-", ignore_cleanup_errors=True) as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], env=env, check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], env=env, check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], env=env, check=True)
+            (repo / "app.js").write_text("export function ok(x) { return x + 1; }\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "app.js"], env=env, check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], env=env, check=True)
+            commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], env=env, text=True).strip()
+            env["AIHUMANIFIER_ALLOWED_ROOTS"] = str(repo)
+
+            base_proc = subprocess.run(
+                [sys.executable, "-B", "-m", "aihumanifier", "audit", "--root", str(repo), "--commit", commit, "--schema-version", "0.2"],
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=True,
+            )
+            base_rep = json.loads(base_proc.stdout)
+            finite_pkt = json.dumps(
+                {
+                    "schema_version": "0.2",
+                    "source_commit": commit,
+                    "snapshot_id": base_rep["snapshot_id"],
+                    "deterministic_result_id": base_rep["deterministic_result_id"],
+                    "catalog_version": base_rep["catalog_version"],
+                    "rubric_version": base_rep["rubric_version"],
+                    "profile_id": base_rep["profile_id"],
+                    "reviewer": {"review_mode": "host_agent", "reviewer_id": "host-test", "model_id": "test"},
+                    "observations": [],
+                    "coverage_claims": [],
+                }
+            )
+
+            # 1. Finite input with closed stdin completes cleanly within caller timeout
+            ok_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "aihumanifier",
+                    "audit",
+                    "--root",
+                    str(repo),
+                    "--commit",
+                    commit,
+                    "--schema-version",
+                    "0.2",
+                    "--contextual-input",
+                    "-",
+                ],
+                cwd=REPO_ROOT,
+                env=env,
+                input=finite_pkt,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stderr)
+            ok_rep = json.loads(ok_proc.stdout)
+            self.assertTrue(ok_rep["coverage"]["contextual"]["provided"])
+
+            # 2. Stalled open stdin is terminated cleanly by caller-enforced wall timeout
+            stalled = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "aihumanifier",
+                    "audit",
+                    "--root",
+                    str(repo),
+                    "--commit",
+                    commit,
+                    "--schema-version",
+                    "0.2",
+                    "--contextual-input",
+                    "-",
+                ],
+                cwd=REPO_ROOT,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    stalled.wait(timeout=1.0)
+            finally:
+                stalled.kill()
+                if stalled.stdin is not None:
+                    stalled.stdin.close()
+                stalled.communicate(timeout=5)
+            self.assertNotEqual(stalled.returncode, 0)

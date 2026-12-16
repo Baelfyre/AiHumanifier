@@ -35,5 +35,19 @@ Run `aihumanifier --help` and `aihumanifier <command> --help` for full options. 
 ## P14 Unified Review (`--schema-version 0.2`)
 
 - Use `--schema-version 0.2` on `audit`, `analyze`, `critique`, or `refine` to emit UCQT/UCQI unified reports with root-cause correlation and non-mutating proposals (`execution_authorized: false`).
-- Pass optional local contextual packets with `--contextual-input <path|->` and `--trust-policy verified_only|attested_review` (default `verified_only`).
+- Pass optional contextual packets exclusively via stdin with `--contextual-input -` and `--trust-policy verified_only|attested_review` (default `verified_only`). Direct file paths are rejected before any filesystem access.
+- Invoking hosts must supply finite UTF-8 JSON (at most 4 MiB), close stdin (EOF), and enforce a caller-level process wall timeout. On Windows, cooperative audit deadlines cannot interrupt a blocked stdin read if the caller leaves stdin open.
 - Compare two validated v0.2 reports under fixed paired baseline exposure with `aihumanifier compare-audit <baseline.json> <candidate.json>`.
+
+```python
+import subprocess
+
+result = subprocess.run(
+    ["aihumanifier", "audit", "--root", "/path/to/repo", "--schema-version", "0.2", "--contextual-input", "-"],
+    input=packet_json_text,
+    text=True,
+    capture_output=True,
+    timeout=60,
+    check=False,
+)
+```

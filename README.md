@@ -50,14 +50,46 @@ All reporting commands emit bounded, sanitized UTF-8 JSON or Markdown to stdout 
 
 ## P14 Unified Review Engine (`--schema-version 0.2`)
 
-Schema version `0.2` adds the Unified Code Quality Taxonomy (UCQT, 14 families mapped to 8 dimensions), the smooth rational Unified Code Quality Index (`UCQI-1.0-draft`, exact rational arithmetic serialized to 6 decimal places with `ROUND_HALF_EVEN`), root-cause finding correlation, optional local contextual packet ingestion (`--contextual-input`, default `--trust-policy verified_only` or optional `attested_review`), grouped non-mutating revision proposals (`execution_authorized: false`), narrow Git LFS compatibility (`lfs.repositoryformatversion = 0` singleton plus bounded v1 pointer detection), and fixed paired-exposure comparison (`compare-audit`).
+Schema version `0.2` adds the Unified Code Quality Taxonomy (UCQT, 14 families mapped to 8 dimensions), the smooth rational Unified Code Quality Index (`UCQI-1.0-draft`, exact rational arithmetic serialized to 6 decimal places with `ROUND_HALF_EVEN`), root-cause finding correlation, optional stdin-only contextual packet ingestion (`--contextual-input -`, default `--trust-policy verified_only` or optional `attested_review`), grouped non-mutating revision proposals (`execution_authorized: false`), narrow Git LFS compatibility (`lfs.repositoryformatversion = 0` singleton plus bounded v1 pointer detection), and fixed paired-exposure comparison (`compare-audit`).
 
 ```bash
 aihumanifier audit --root /path/to/repo --schema-version 0.2 --asbe
 aihumanifier critique --root /path/to/repo --schema-version 0.2
-aihumanifier audit --root /path/to/repo --schema-version 0.2 --contextual-input packet.json --trust-policy verified_only
+aihumanifier audit --root /path/to/repo --schema-version 0.2 --contextual-input - --trust-policy verified_only < packet.json
 aihumanifier compare-audit baseline-v02.json candidate-v02.json
 aihumanifier report unified-v02.json --format markdown
+```
+
+### Contextual input host invocation contract
+
+- `--contextual-input` accepts `-` (stdin) only. Direct file paths are rejected before any filesystem access.
+- Invoking hosts must supply finite UTF-8 JSON (at most 4 MiB), close stdin (EOF), and enforce a caller-level process wall timeout.
+- On Windows, the CLI cooperative deadline checks cannot interrupt a blocked stdin read if the caller leaves stdin open.
+
+Minimal host invocation using standard `subprocess` timeout handling:
+
+```python
+import subprocess
+
+result = subprocess.run(
+    [
+        "aihumanifier",
+        "audit",
+        "--root",
+        "/path/to/repo",
+        "--schema-version",
+        "0.2",
+        "--contextual-input",
+        "-",
+        "--trust-policy",
+        "verified_only",
+    ],
+    input=packet_json_text,
+    text=True,
+    capture_output=True,
+    timeout=60,
+    check=False,
+)
 ```
 
 Legacy schema `0.1` remains the default for backward compatibility.
