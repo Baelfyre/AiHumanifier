@@ -188,6 +188,103 @@ def _obs(
     }
 
 
+
+def _call_parts(source: bytes, call: Any) -> tuple[str, str, list[Any]]:
+    callee = call.child_by_field_name("function")
+    if callee is None:
+        return "", "", []
+    receiver = ""
+    if callee.type == "member_expression":
+        obj = callee.child_by_field_name("object")
+        prop = callee.child_by_field_name("property")
+        receiver = _node_text(source, obj) if obj is not None else ""
+        name = _node_text(source, prop) if prop is not None else ""
+    elif callee.type == "identifier":
+        name = _node_text(source, callee)
+    else:
+        return "", "", []
+    args = call.child_by_field_name("arguments")
+    return receiver, name, [a for a in args.named_children if a.type != "comment"] if args else []
+
+
+def _reference(source: bytes, node: Any) -> str | None:
+    if node.type == "identifier":
+        return _node_text(source, node)
+    if node.type == "member_expression":
+        obj = node.child_by_field_name("object")
+        prop = node.child_by_field_name("property")
+        if obj is not None and prop is not None and obj.type in {"identifier", "this"} and prop.type == "property_identifier":
+            return _node_text(source, obj) + "." + _node_text(source, prop)
+    return None
+
+
+def _listener_key(source: bytes, receiver: str, args: list[Any]) -> tuple[str, str, str, bool] | None:
+    if len(args) < 2:
+        return None
+    event = args[0]
+    if event.type != "string" and not (
+        event.type == "template_string" and not any(ch.type == "template_substitution" for ch in event.named_children)
+    ):
+        return None
+    callback = _reference(source, args[1])
+    if callback is None:
+        return None
+    capture = False
+    if len(args) >= 3:
+        opt = args[2]
+        if opt.type in {"true", "false"}:
+            capture = opt.type == "true"
+        elif opt.type == "object":
+            for item in opt.named_children:
+                if item.type == "comment":
+                    continue
+                if item.type != "pair":
+                    return None
+                key = item.child_by_field_name("key")
+                val = item.child_by_field_name("value")
+                if key is None or val is None:
+                    return None
+                if _node_text(source, key).strip(chr(34) + chr(39)) == "capture":
+                    if val.type not in {"true", "false"}:
+                        return None
+                    capture = val.type == "true"
+        else:
+            return None
+    return receiver, _node_text(source, args[0])[1:-1], callback, capture
+
+
+def _has_signal_option(source: bytes, args: list[Any]) -> bool:
+    if len(args) < 3 or args[2].type != "object":
+        return False
+    for item in args[2].named_children:
+        if item.type == "pair":
+            key = item.child_by_field_name("key")
+            val = item.child_by_field_name("value")
+            if key is not None and val is not None and _node_text(source, key).strip(chr(34) + chr(39)) == "signal":
+                if val.type in {"identifier", "member_expression"}:
+                    return True
+    return False
+
+
+def _detached_kind(source: bytes, stmt: Any, async_names: set[str]) -> tuple[Any, str] | None:
+    children = [ch for ch in stmt.named_children if ch.type != "comment"]
+    if len(children) != 1:
+        return None
+    expr = children[0]
+    if expr.type == "new_expression":
+        ctor = expr.child_by_field_name("constructor")
+        if ctor is not None and ctor.type == "identifier" and _node_text(source, ctor) == "Promise":
+            return expr, "new_Promise"
+    elif expr.type == "call_expression":
+        callee = expr.child_by_field_name("function")
+        _, name, args = _call_parts(source, expr)
+        if callee is not None and callee.type == "member_expression" and name == "then" and len(args) < 2:
+            return expr, "unhandled_then"
+        if callee is not None and callee.type == "identifier" and name in async_names:
+            return expr, f"async_call:{name}"
+    return None
+
+
 def evaluate_ast_rules(
     unit: SourceUnit,
     nodes: list[tuple[object, int, bool, object | None]],
@@ -453,13 +550,42 @@ def evaluate_ast_rules(
                     async_func_names.add(_node_text(unit.content, nm))
 
     _RESOURCE_ACQUIRE_PROPS = frozenset({"setInterval", "addEventListener", "createReadStream", "createWriteStream", "openSync"})
-    _RESOURCE_CLEANUP_TOKENS = {
-        "setInterval": ("clearInterval",),
-        "addEventListener": ("removeEventListener", "signal"),
-        "createReadStream": ("close", "destroy", "pipe"),
-        "createWriteStream": ("close", "destroy", "end"),
-        "openSync": ("closeSync", "close"),
-    }
+    # Function-level acquisitions only; one-shot timeouts are excluded.
+    cleanup_names = {"clearInterval", "removeEventListener", "close", "closeSync", "destroy", "pipe", "end"}
+
+    # Extend existing promise forms to module scope, without descending into functions.
+    module_async_names: set[str] = set()
+    for node, _depth, _tern, parent in nodes:
+        if parent is None:
+            continue
+        if node.type == "function_declaration" and parent.type == "program" and any(ch.type == "async" for ch in node.children):
+            nm = node.child_by_field_name("name")
+            if nm is not None:
+                module_async_names.add(_node_text(unit.content, nm))
+        elif node.type == "variable_declarator" and parent.type in {"lexical_declaration", "variable_declaration"}:
+            outer = parent_map.get(id(parent))
+            val = node.child_by_field_name("value")
+            nm = node.child_by_field_name("name")
+            if outer is not None and outer.type == "program" and nm is not None and val is not None and val.type in {"arrow_function", "function_expression"} and any(ch.type == "async" for ch in val.children):
+                module_async_names.add(_node_text(unit.content, nm))
+    opps["JS-COR-002"] += 1
+    for node, _depth, _tern, _parent in nodes:
+        if node.type != "expression_statement":
+            continue
+        cur = parent_map.get(id(node))
+        while cur is not None and cur.type not in _FUNCTION_TYPES and cur.type not in {"program", "class_declaration", "class_expression", "class_static_block", "generator_function", "generator_function_declaration"}:
+            cur = parent_map.get(id(cur))
+        if cur is None or cur.type != "program":
+            continue
+        found = _detached_kind(unit.content, node, module_async_names)
+        if found is not None:
+            dp_node, dp_kind = found
+            observations.append(_obs(
+                unit=unit, rule_id="JS-COR-002", node=dp_node, parent_map=parent_map,
+                scope_labels=scope_labels, severity="informational", disposition="advisory",
+                confidence="medium", reason_code="POTENTIAL_DETACHED_PROMISE",
+                facts=[{"fact_code": "UNHANDLED_PROMISE_OBSERVED", "value": True}], extra_sig=dp_kind,
+            ))
 
     for fn in func_nodes:
         for rid in (
@@ -493,12 +619,41 @@ def evaluate_ast_rules(
         returned_idents: set[str] = set()
         resource_acquisitions: list[tuple[str, object, str | None]] = []
         detached_promises: list[tuple[object, str]] = []
+        listener_cleanup: set[tuple[str, str, str, bool]] = set()
+        handle_cleanup: set[tuple[str, str, str | None]] = set()
+        callback_cleanup: dict[tuple[int, int], tuple[set, set]] = {}
+        callback_bindings: dict[str, list[tuple[int, int]]] = defaultdict(list)
+
+        def record_cleanup(call: Any, listeners: set, handles: set) -> None:
+            receiver, name, args = _call_parts(unit.content, call)
+            if name == "removeEventListener":
+                key = _listener_key(unit.content, receiver, args)
+                if key is not None:
+                    listeners.add(key)
+            elif name in cleanup_names:
+                handles.add((receiver, name, _reference(unit.content, args[0]) if args else None))
+                handles.add((receiver, name, None))  # stream receiver form
+
 
         while fstack:
             cur, cdepth, in_loop, cur_parent = fstack.pop()
             ctype = cur.type  # type: ignore[attr-defined]
             if cur is not fn and ctype in _FUNCTION_TYPES:
-                # Count identifier references inside nested closures conservatively
+                # Count references, but match cleanup only inside the directly
+                # associated callback or a directly returned cleanup closure.
+                key = (cur.start_byte, cur.end_byte)
+                nested_listeners: set[tuple[str, str, str, bool]] = set()
+                nested_handles: set[tuple[str, str, str | None]] = set()
+                callback_cleanup[key] = (nested_listeners, nested_handles)
+                name_node = None
+                if ctype == "function_declaration" and cur_parent == body:
+                    name_node = cur.child_by_field_name("name")
+                elif cur_parent is not None and cur_parent.type == "variable_declarator":
+                    decl = cur_parent.parent
+                    if decl is not None and decl.parent == body:
+                        name_node = cur_parent.child_by_field_name("name")
+                if name_node is not None and name_node.type == "identifier":
+                    callback_bindings[_node_text(unit.content, name_node)].append(key)
                 cstack = [cur]
                 while cstack:
                     sub = cstack.pop()
@@ -506,8 +661,17 @@ def evaluate_ast_rules(
                         ident_uses[_node_text(unit.content, sub)] += 1
                     elif sub.type == "property_identifier":
                         prop_uses.add(_node_text(unit.content, sub))
+                    if sub.type == "call_expression":
+                        nested = sub.parent
+                        while nested is not None and nested != cur and nested.type not in _FUNCTION_TYPES:
+                            nested = nested.parent
+                        if nested == cur:
+                            record_cleanup(sub, nested_listeners, nested_handles)
                     for sc in sub.named_children:
                         cstack.append(sc)
+                if cur_parent is not None and cur_parent.type == "return_statement":
+                    listener_cleanup.update(nested_listeners)
+                    handle_cleanup.update(nested_handles)
                 continue
             if ctype in _BRANCH_TYPES:
                 branches += 1
@@ -532,6 +696,7 @@ def evaluate_ast_rules(
                             local_decls.append((_node_text(unit.content, nm), nm, decl))
             if ctype == "call_expression":
                 callee = cur.child_by_field_name("function")
+                record_cleanup(cur, listener_cleanup, handle_cleanup)
                 acq_name: str | None = None
                 if callee is not None and callee.type == "identifier":
                     cname = _node_text(unit.content, callee)
@@ -555,26 +720,9 @@ def evaluate_ast_rules(
                                 bound_var = _node_text(unit.content, bn)
                         resource_acquisitions.append((acq_name, cur, bound_var))
             if ctype == "expression_statement":
-                expr_children = [ch for ch in cur.named_children if ch.type != "comment"]
-                if len(expr_children) == 1:
-                    expr = expr_children[0]
-                    if expr.type == "new_expression":
-                        ctor = expr.child_by_field_name("constructor")
-                        if ctor is not None and ctor.type == "identifier" and _node_text(unit.content, ctor) == "Promise":
-                            detached_promises.append((expr, "new_Promise"))
-                    elif expr.type == "call_expression":
-                        callee = expr.child_by_field_name("function")
-                        args_n = expr.child_by_field_name("arguments")
-                        if callee is not None and callee.type == "member_expression":
-                            prop = callee.child_by_field_name("property")
-                            if prop is not None and _node_text(unit.content, prop) == "then":
-                                arg_items = [a for a in (args_n.named_children if args_n is not None else []) if a.type != "comment"]
-                                if len(arg_items) < 2:
-                                    detached_promises.append((expr, "unhandled_then"))
-                        elif callee is not None and callee.type == "identifier":
-                            cname = _node_text(unit.content, callee)
-                            if cname in async_func_names:
-                                detached_promises.append((expr, f"async_call:{cname}"))
+                found = _detached_kind(unit.content, cur, async_func_names)
+                if found is not None:
+                    detached_promises.append(found)
             if ctype == "identifier":
                 ident_uses[_node_text(unit.content, cur)] += 1
             elif ctype == "property_identifier":
@@ -586,8 +734,35 @@ def evaluate_ast_rules(
         for acq_name, acq_node, bound_var in resource_acquisitions:
             if bound_var is not None and bound_var in returned_idents:
                 continue  # Ownership transferred to caller
-            cleanup_tokens = _RESOURCE_CLEANUP_TOKENS.get(acq_name, ())
-            if any(tok in all_tokens for tok in cleanup_tokens):
+            receiver, _, args = _call_parts(unit.content, acq_node)
+            matched = False
+            callback = args[1] if acq_name == "addEventListener" and len(args) >= 2 else (
+                args[0] if acq_name == "setInterval" and args else None
+            )
+            own_listeners, own_handles = set(), set()
+            if callback is not None:
+                cb_key = None
+                if callback.type in _FUNCTION_TYPES:
+                    cb_key = (callback.start_byte, callback.end_byte)
+                elif callback.type == "identifier":
+                    keys = callback_bindings.get(_node_text(unit.content, callback), [])
+                    if len(keys) == 1:
+                        cb_key = keys[0]
+                if cb_key is not None:
+                    own_listeners, own_handles = callback_cleanup.get(cb_key, (set(), set()))
+            if acq_name == "addEventListener":
+                key = _listener_key(unit.content, receiver, args)
+                matched = (key is not None and (key in listener_cleanup or key in own_listeners)) or _has_signal_option(unit.content, args)
+            elif bound_var is not None:
+                if acq_name == "setInterval":
+                    match = (receiver, "clearInterval", bound_var)
+                    matched = match in handle_cleanup or match in own_handles
+                elif acq_name == "openSync":
+                    matched = any((receiver, name, bound_var) in handle_cleanup for name in ("closeSync", "close"))
+                else:
+                    methods = ("close", "destroy", "pipe") if acq_name == "createReadStream" else ("close", "destroy", "end")
+                    matched = any((bound_var, name, None) in handle_cleanup for name in methods)
+            if matched:
                 continue
             observations.append(
                 _obs(
