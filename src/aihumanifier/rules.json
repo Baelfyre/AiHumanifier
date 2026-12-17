@@ -296,9 +296,32 @@
       "status": "active",
       "principles": ["Security"],
       "action_code": "SANITIZE_OR_AVOID_HTML_SINK",
-      "explanation": "Assignment to innerHTML or outerHTML sink observed.",
-      "applicability": "AST-confirmed member assignment to innerHTML or outerHTML with non-literal right-hand side.",
-      "exceptions": "Values proven sanitized by a verified HTML sanitizer or strictly trusted static templates.",
+      "explanation": "HTML injection sink observed via direct dot-property innerHTML or outerHTML assignment, insertAdjacentHTML call, or document.write/document.writeln call.",
+      "applicability": "AST-confirmed direct dot-property member_expression assignment to innerHTML or outerHTML on any receiver with a right-hand side whose AST node type is not string or number (template_string is not excluded); direct dot-property member_expression call to insertAdjacentHTML on any receiver regardless of arguments; or direct dot-property call to document.write or document.writeln where the receiver object text is document regardless of arguments. Computed or bracket-property subscript_expression accesses (e.g., el['innerHTML'], document['write']) are excluded.",
+      "applicability_contract": {
+        "syntax_form": "direct_dot_member_expression",
+        "excluded_syntax_forms": ["computed_subscript_expression"],
+        "assignment_sinks": {
+          "properties": ["innerHTML", "outerHTML"],
+          "receiver": "any_member_expression",
+          "excluded_rhs_ast_types": ["string", "number"]
+        },
+        "call_sinks": [
+          {
+            "property": "insertAdjacentHTML",
+            "receiver": "any_member_expression",
+            "excluded_arg_ast_types": [],
+            "min_arguments": 0
+          },
+          {
+            "properties": ["write", "writeln"],
+            "receiver": "document",
+            "excluded_arg_ast_types": [],
+            "min_arguments": 0
+          }
+        ]
+      },
+      "exceptions": "Static string or number assignments to innerHTML/outerHTML and computed/bracket-property accesses across all five sinks are excluded by AST detection; values proven sanitized by a verified HTML sanitizer or strictly trusted static templates remain advisory exceptions.",
       "safety_risks": "Switching to textContent changes rendering if markup is intentionally required.",
       "remediation": "Verify sanitization or use text-safe DOM APIs."
     },

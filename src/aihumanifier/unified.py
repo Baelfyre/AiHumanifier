@@ -233,13 +233,15 @@ def run_unified_audit(
     ctx_claims_by_rule: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
     if contextual_packet is not None:
-        existing_ids = {o["observation_id"] for o in det_observations}
+        existing_obs_by_id = {o["observation_id"]: o for o in det_observations}
+        existing_ids = set(existing_obs_by_id)
         ctx_obs, ctx_decisions, ctx_claims, ctx_meta = validate_contextual_packet(
             contextual_packet,
             inventory=inventory,
             snapshot_id=snapshot_id,
             deterministic_result_id=deterministic_result_id,
             existing_observation_ids=existing_ids,
+            existing_observations=existing_obs_by_id,
             trust_policy=trust_policy,
             known_opportunities=known_opportunities,
             scope_spans_by_path=scope_spans_by_path,

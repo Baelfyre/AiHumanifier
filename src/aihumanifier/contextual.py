@@ -8,6 +8,7 @@ import sys
 from typing import Any
 
 from .contracts import InventoryResult
+from .correlation import canonical_digest
 from .errors import InputError, ScopeError
 from .js_rules import load_catalog
 from .reporting import MAX_REPORT_BYTES, parse_strict_json_object
@@ -102,6 +103,7 @@ def validate_contextual_packet(
     snapshot_id: str,
     deterministic_result_id: str,
     existing_observation_ids: set[str],
+    existing_observations: dict[str, dict[str, Any]] | None = None,
     trust_policy: str = "verified_only",
     known_opportunities: dict[str, str] | None = None,
     scope_spans_by_path: dict[str, list[tuple[int, int, str]]] | None = None,
@@ -175,9 +177,6 @@ def validate_contextual_packet(
         opp_id = obs["opportunity_id"]
         if not isinstance(opp_id, str) or not _HEX64_RE.fullmatch(opp_id):
             raise InputError("invalid opportunity_id")
-        if known_opportunities is not None:
-            if opp_id not in known_opportunities or known_opportunities[opp_id] != rid:
-                raise InputError("observation opportunity_id is unknown or mismatched for rule_id")
         if obs["proposed_severity"] not in valid_sevs:
             raise InputError("invalid proposed_severity")
         if obs["confidence"] not in _CONFIDENCES:
@@ -255,6 +254,39 @@ def validate_contextual_packet(
 
         rule = rules_by_id[rid]
         primary_anc = validated_anchors[0]
+        if known_opportunities is not None:
+            if refs and existing_observations is not None:
+                is_ctx_opp = opp_id in known_opportunities and known_opportunities[opp_id] == rid
+                for ref in refs:
+                    target = existing_observations[ref]
+                    if (
+                        primary_anc["path"] != target["path"]
+                        or primary_anc["source_sha256"] != target["source_sha256"]
+                        or primary_anc["end_byte"] <= target["start_byte"]
+                        or target["end_byte"] <= primary_anc["start_byte"]
+                    ):
+                        raise InputError("adjudication anchor does not match referenced observation")
+                    if is_ctx_opp:
+                        if target["ucqt_family"] != rule["ucqt_family"]:
+                            raise InputError("adjudication rule_id family does not match referenced observation")
+                        # A registered contextual opportunity must cover the referenced file
+                        # or the explicitly registered repository-wide scope.
+                        if opp_id not in {
+                            canonical_digest({"v": "opp-v1", "snapshot_id": snapshot_id, "rule_id": rid, "path": path})
+                            for path in (target["path"], "*")
+                        }:
+                            raise InputError("adjudication opportunity scope does not match referenced observation")
+                    else:
+                        if target["rule_id"] != rid:
+                            raise InputError("adjudication rule_id does not match referenced observation")
+                        expected_opp = canonical_digest(
+                            {"v": "opp-v1", "snapshot_id": snapshot_id, "rule_id": rid, "path": target["path"]}
+                        )
+                        if opp_id != expected_opp:
+                            raise InputError("observation opportunity_id is unknown or mismatched for rule_id")
+            else:
+                if opp_id not in known_opportunities or known_opportunities[opp_id] != rid:
+                    raise InputError("observation opportunity_id is unknown or mismatched for rule_id")
         if trust_policy == "attested_review" and obs["decision"] == "accept":
             disp = "confirmed"
             basis = "reviewer_attested"

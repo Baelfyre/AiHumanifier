@@ -197,38 +197,120 @@ def correlate_observations(
         confirmation_basis = primary.get("confirmation_basis", "deterministic_observation")
         adjudications: list[dict[str, Any]] = []
 
-        # Apply contextual decisions referencing any member without erasing locally verified defects
+        # Resolve contextual decisions collectively so substantive outcomes are independent of input order
+        group_decisions: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for m in members:
             for dec in disputes_by_obs.get(m["observation_id"], []):
-                d_action = dec["decision"]
-                adjudications.append(
-                    {
-                        "observation_id": dec["observation_id"],
-                        "decision": d_action,
-                        "reason_code": dec["reason_code"],
-                        "reviewer_id": dec.get("reviewer_id", "UNKNOWN"),
-                    }
-                )
-                if d_action in {"exception", "reject", "dispute"}:
-                    if m["disposition"] == "confirmed" and m.get("confirmation_basis") == "locally_verified":
-                        # Never erase a locally verified defect on host assertion alone
-                        adjudications[-1]["effect"] = "dispute_recorded_local_penalty_preserved"
-                    elif trust_policy == "verified_only" and m.get("evidence_kind") in {"ast", "lexical", "lexical_structural"}:
-                        # Host claims cannot override established deterministic evidence under verified_only
-                        adjudications[-1]["effect"] = "dispute_recorded_deterministic_preserved"
-                    elif trust_policy == "attested_review" and d_action == "exception":
-                        disposition = "justified_exception"
-                        confirmation_basis = "reviewer_attested"
-                        adjudications[-1]["effect"] = "attested_exception_applied"
+                group_decisions.append((m, dec))
+
+        if group_decisions:
+            group_locally_verified = any(
+                m["disposition"] == "confirmed" and m.get("confirmation_basis") == "locally_verified"
+                for m in members
+            )
+            if group_locally_verified:
+                for _m, dec in group_decisions:
+                    d_action = dec["decision"]
+                    if d_action in {"exception", "reject", "dispute"}:
+                        effect = "dispute_recorded_local_penalty_preserved"
+                    elif d_action == "accept":
+                        effect = (
+                            "confirmation_already_present"
+                            if trust_policy == "attested_review"
+                            else "accept_ignored_under_verified_only"
+                        )
                     else:
-                        disposition = "disputed"
-                        adjudications[-1]["effect"] = "dispute_recorded"
-                elif d_action == "accept" and trust_policy == "attested_review":
-                    if disposition != "confirmed":
+                        effect = "advisory_decision_recorded_no_change"
+                    adjudications.append(
+                        {
+                            "observation_id": dec["observation_id"],
+                            "decision": d_action,
+                            "reason_code": dec["reason_code"],
+                            "reviewer_id": dec.get("reviewer_id", "UNKNOWN"),
+                            "effect": effect,
+                        }
+                    )
+            elif trust_policy == "verified_only":
+                has_non_det_dispute = False
+                for m, dec in group_decisions:
+                    d_action = dec["decision"]
+                    if d_action in {"exception", "reject", "dispute"}:
+                        if m.get("evidence_kind") in {"ast", "lexical", "lexical_structural"}:
+                            effect = "dispute_recorded_deterministic_preserved"
+                        else:
+                            has_non_det_dispute = True
+                            effect = "dispute_recorded"
+                    elif d_action == "accept":
+                        effect = "accept_ignored_under_verified_only"
+                    else:
+                        effect = "advisory_decision_recorded_no_change"
+                    adjudications.append(
+                        {
+                            "observation_id": dec["observation_id"],
+                            "decision": d_action,
+                            "reason_code": dec["reason_code"],
+                            "reviewer_id": dec.get("reviewer_id", "UNKNOWN"),
+                            "effect": effect,
+                        }
+                    )
+                if has_non_det_dispute:
+                    disposition = "disputed"
+            else:
+                # trust_policy == "attested_review" and not locally_verified
+                accepts = [dec for _m, dec in group_decisions if dec["decision"] == "accept"]
+                exceptions = [dec for _m, dec in group_decisions if dec["decision"] == "exception"]
+                disputes = [dec for _m, dec in group_decisions if dec["decision"] in {"dispute", "reject"}]
+                accept_severities = {dec["proposed_severity"] for dec in accepts}
+
+                severity_conflict = len(accept_severities) > 1 or (
+                    bool(accepts)
+                    and primary["disposition"] == "confirmed"
+                    and next(iter(accept_severities)) != primary["severity"]
+                )
+                has_conflict = (
+                    bool(disputes)
+                    or (bool(accepts) and bool(exceptions))
+                    or severity_conflict
+                )
+
+                if has_conflict:
+                    disposition = "disputed"
+                    severity = primary["severity"]
+                    confirmation_basis = primary.get("confirmation_basis", "deterministic_observation")
+                elif exceptions:
+                    disposition = "justified_exception"
+                    severity = primary["severity"]
+                    confirmation_basis = "reviewer_attested"
+                elif accepts:
+                    if primary["disposition"] != "confirmed":
                         disposition = "confirmed"
-                        severity = dec["proposed_severity"]
+                        severity = next(iter(accept_severities))
                         confirmation_basis = "reviewer_attested"
-                        adjudications[-1]["effect"] = "attested_confirmation_applied"
+
+                for _m, dec in group_decisions:
+                    d_action = dec["decision"]
+                    if d_action in {"dispute", "reject"}:
+                        effect = "dispute_recorded"
+                    elif d_action == "exception":
+                        effect = "conflict_preserved_disputed" if has_conflict else "attested_exception_applied"
+                    elif d_action == "accept":
+                        if has_conflict:
+                            effect = "conflict_preserved_disputed"
+                        elif primary["disposition"] == "confirmed":
+                            effect = "confirmation_already_present"
+                        else:
+                            effect = "attested_confirmation_applied"
+                    else:
+                        effect = "advisory_decision_recorded_no_change"
+                    adjudications.append(
+                        {
+                            "observation_id": dec["observation_id"],
+                            "decision": d_action,
+                            "reason_code": dec["reason_code"],
+                            "reviewer_id": dec.get("reviewer_id", "UNKNOWN"),
+                            "effect": effect,
+                        }
+                    )
 
         group_id = canonical_digest(
             {
