@@ -1,0 +1,213 @@
+{
+  "rubric_version": "UCQI-1.0-draft",
+  "status": "PROPOSED_NOT_CALIBRATED",
+  "catalog_version": "2.0.0",
+  "profile_id": "js-unified-1-draft",
+  "language": "javascript",
+  "extensions": [
+    ".js",
+    ".cjs",
+    ".mjs"
+  ],
+  "severity_units": {
+    "informational": 0,
+    "minor": 1,
+    "moderate": 3,
+    "major": 6,
+    "critical": 10
+  },
+  "dimensions": [
+    {
+      "id": "correctness_and_reliability",
+      "weight": 20,
+      "midpoint_units_per_kloc": 10,
+      "ucqt_families": [
+        "COR",
+        "ERR",
+        "LIF"
+      ]
+    },
+    {
+      "id": "security_and_integrity",
+      "weight": 20,
+      "midpoint_units_per_kloc": 10,
+      "ucqt_families": [
+        "SEC"
+      ]
+    },
+    {
+      "id": "simplicity",
+      "weight": 15,
+      "midpoint_units_per_kloc": 10,
+      "ucqt_families": [
+        "CMP",
+        "ABS"
+      ]
+    },
+    {
+      "id": "architecture_and_design",
+      "weight": 15,
+      "midpoint_units_per_kloc": 10,
+      "ucqt_families": [
+        "ARC"
+      ]
+    },
+    {
+      "id": "redundancy_and_maintainability",
+      "weight": 10,
+      "midpoint_units_per_kloc": 10,
+      "ucqt_families": [
+        "RED"
+      ]
+    },
+    {
+      "id": "readability_and_consistency",
+      "weight": 10,
+      "midpoint_units_per_kloc": 10,
+      "ucqt_families": [
+        "NAM",
+        "DOC",
+        "IDI",
+        "CON"
+      ]
+    },
+    {
+      "id": "efficiency",
+      "weight": 5,
+      "midpoint_units_per_kloc": 10,
+      "ucqt_families": [
+        "EFF"
+      ]
+    },
+    {
+      "id": "testability_and_verification",
+      "weight": 5,
+      "midpoint_units_per_kloc": 10,
+      "ucqt_families": [
+        "TST"
+      ]
+    }
+  ],
+  "primary_dimension_by_family": {
+    "COR": "correctness_and_reliability",
+    "ERR": "correctness_and_reliability",
+    "LIF": "correctness_and_reliability",
+    "SEC": "security_and_integrity",
+    "CMP": "simplicity",
+    "ABS": "simplicity",
+    "ARC": "architecture_and_design",
+    "RED": "redundancy_and_maintainability",
+    "NAM": "readability_and_consistency",
+    "DOC": "readability_and_consistency",
+    "IDI": "readability_and_consistency",
+    "CON": "readability_and_consistency",
+    "EFF": "efficiency",
+    "TST": "testability_and_verification"
+  },
+  "formula": {
+    "id": "rational_density_v1",
+    "expression": "W * U / (U + M * max(N / 1000, 0.5))",
+    "eligible_sloc_unit": "physical_lines_with_nontrivia_token",
+    "minimum_exposure_kloc": "0.5",
+    "scope_levels": [
+      "file",
+      "module",
+      "repository"
+    ],
+    "block_score": "optional_same_formula",
+    "numeric_intermediate": "exact_rational",
+    "serialization": "decimal_string_6_places_round_half_even",
+    "total_rounding": "round_exact_rational_sum_not_sum_of_rounded_dimensions",
+    "band_evaluation": "exact_rational_before_rounding",
+    "semantic_recomputation_source": "exact_integer_units_and_exposure",
+    "small_file_floor_semantics": "files_under_500_sloc_share_0.5_kloc_floor_unit_driven",
+    "empty_scope_score": null,
+    "unknown_exposure_score": null,
+    "primary_unit": "unique_confirmed_group",
+    "aggregate_method": "recompute_unique_groups_and_union_exposure_not_average"
+  },
+  "bands": [
+    {
+      "min_inclusive": 0,
+      "max_exclusive": 10,
+      "label": "low_measured_technical_debt"
+    },
+    {
+      "min_inclusive": 10,
+      "max_exclusive": 25,
+      "label": "minor_improvement_needed"
+    },
+    {
+      "min_inclusive": 25,
+      "max_exclusive": 45,
+      "label": "moderate_technical_debt"
+    },
+    {
+      "min_inclusive": 45,
+      "max_exclusive": 70,
+      "label": "substantial_technical_debt"
+    },
+    {
+      "min_inclusive": 70,
+      "max_exclusive": 100,
+      "label": "severe_technical_debt"
+    }
+  ],
+  "classification_conditions": {
+    "required_status": "ASSESSED_WITHIN_PROFILE",
+    "critical_override": true,
+    "provisional_classification": null,
+    "author_attribution": false
+  },
+  "coverage": {
+    "policy_id": "criterion_opportunity_v1",
+    "opportunity_states": [
+      "assessed",
+      "not_applicable",
+      "not_assessed",
+      "inconclusive",
+      "disputed"
+    ],
+    "unknown_denominator": null,
+    "criterion_fraction": "completed_applicable_opportunities / expected_applicable_opportunities",
+    "dimension_aggregation": "equal_weight_applicable_criteria_in_frozen_profile",
+    "global_aggregation": "fixed_dimension_weights_over_applicable_dimensions",
+    "report_not_applicable_weight": true,
+    "report_ast_bytes_separately": true,
+    "unknown_or_partial_is_not_pass": true
+  },
+  "comparison": {
+    "policy_id": "fixed_baseline_exposure_v1",
+    "requires_same": [
+      "rubric",
+      "profile",
+      "rule_semantics",
+      "eligibility_policy",
+      "language",
+      "trust_policy",
+      "capability",
+      "comparable_coverage"
+    ],
+    "paired_exposure": "max(baseline_matched_eligible_sloc / 1000, 0.5)",
+    "incompatible_status": "NONCOMPARABLE",
+    "unmatched_disappearing_finding": "unverified",
+    "include_raw_unit_delta": true
+  },
+  "confirmation": {
+    "default_policy": "verified_only",
+    "optional_policy": "attested_review",
+    "verified_defect_cannot_be_erased_by_host_claim": true,
+    "attested_units_separate": true,
+    "attested_status": "PROVISIONAL"
+  },
+  "pattern_clusters": {
+    "score_contribution": 0,
+    "authorship_inference": false
+  },
+  "limits": {
+    "execution_authorized_by_report": false,
+    "automatic_source_mutation": false,
+    "automatic_report_write": false,
+    "network": false
+  }
+}
